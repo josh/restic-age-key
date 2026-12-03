@@ -13,12 +13,12 @@ restic-age-key list \
   --repo /tmp/restic-repo \
   --identity-file key.txt
 
- ID        Age Pubkey  User  Host  Created
-------------------------------------------------------
- abcd1234  age16gj...  john  foo   2025-01-01 12:00:00
- efgh5678  age13er...  john  bar   2025-01-01 12:00:00
- ijkl9012              john  baz   2025-01-01 12:00:00
-------------------------------------------------------
+ ID        Age Pubkey                                               User  Host  Created
+---------------------------------------------------------------------------------------------------
+ abcd1234  age1pq1437yt7eqtzk8vg66e2694xuqrlu4d95rd[...]0jdsx8etwg  john  foo   2025-01-01 12:00:00
+ efgh5678  age1pq1savr5swz2zee33keh8qaywkp2gn8vg94j[...]ctyurxsr02  john  bar   2025-01-01 12:00:00
+ ijkl9012                                                           john  baz   2025-01-01 12:00:00
+---------------------------------------------------------------------------------------------------
 ```
 
 ### `add`
@@ -29,7 +29,7 @@ Add first age key using existing password:
 restic-age-key add \
   --repo /tmp/restic-repo \
   --password secret \
-  --recipient age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+  --recipient age1pq1437yt7eqtzk8vg66e2694xuqrlu4d95rd...
 ```
 
 Add subsequent age keys using another age key:
@@ -38,7 +38,7 @@ Add subsequent age keys using another age key:
 restic-age-key add \
   --repo /tmp/restic-repo \
   --identity-file key.txt \
-  --recipient age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+  --recipient age1pq1437yt7eqtzk8vg66e2694xuqrlu4d95rd...
 ```
 
 ### `set`

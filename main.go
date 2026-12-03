@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -566,7 +567,7 @@ func runKeyList(ctx context.Context, opts commonOptions) error {
 
 		row := []string{
 			markedID,
-			key.AgePubkey,
+			displayPubkey(key.AgePubkey),
 			key.Username,
 			key.Hostname,
 			key.Created,
@@ -815,11 +816,11 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 	}
 
 	if opts.dryRun {
-		verbosef(opts.globalOptions, "[DRY RUN] Add key %s for %s@%s\n", opts.recipient, opts.user, opts.host)
+		verbosef(opts.globalOptions, "[DRY RUN] Add key %s for %s@%s\n", displayPubkey(opts.recipient), opts.user, opts.host)
 		return nil
 	}
 
-	verbosef(opts.globalOptions, "Add key %s for %s@%s\n", opts.recipient, opts.user, opts.host)
+	verbosef(opts.globalOptions, "Add key %s for %s@%s\n", displayPubkey(opts.recipient), opts.user, opts.host)
 
 	if opts.output != "" {
 		if err := writeOutputFile(opts.output, id.Str()+"\n", "key id"); err != nil {
@@ -934,7 +935,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					// way rather than a listing of unrelated keys.
 					ids, missing := matchingAgeKeyIDs(state.ageKeys, []Recipient{{Pubkey: opts.recipient}})
 					if len(missing) > 0 {
-						return fmt.Errorf("recipient %s is not present in the existing repository", opts.recipient)
+						return fmt.Errorf("recipient %s is not present in the existing repository", displayPubkey(opts.recipient))
 					}
 					existingKeyIDs = ids
 
@@ -1007,7 +1008,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 
 		password, data, err := ageEncryptRandomKey(ctx, opts.ageProgram, recipient.Pubkey)
 		if err != nil {
-			return fmt.Errorf("invalid age recipient %s: %w", recipient.Pubkey, err)
+			return fmt.Errorf("invalid age recipient %s: %w", displayPubkey(recipient.Pubkey), err)
 		}
 		encryptedPasswords[recipient.Pubkey] = encryptedAgePassword{password: password, data: data}
 	}
@@ -1025,7 +1026,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 
 	keyError := func(pubkey string, err error) error {
 		if opts.recipientsFile != "" {
-			return fmt.Errorf("failed to create age key for %s: %w", pubkey, err)
+			return fmt.Errorf("failed to create age key for %s: %w", displayPubkey(pubkey), err)
 		}
 		return fmt.Errorf("failed to create age key: %w", err)
 	}
@@ -1033,7 +1034,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 	first := preflight[0]
 	firstEncrypted, ok := encryptedPasswords[first.Pubkey]
 	if !ok {
-		return fmt.Errorf("no validated age encryption for recipient %s", first.Pubkey)
+		return fmt.Errorf("no validated age encryption for recipient %s", displayPubkey(first.Pubkey))
 	}
 
 	repo, be, repoID, err := initializeRepository(ctx, opts, firstEncrypted.password, pol)
@@ -1075,7 +1076,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 	for _, recipient := range preflight[1:] {
 		encrypted, ok := encryptedPasswords[recipient.Pubkey]
 		if !ok {
-			return fmt.Errorf("no validated age encryption for recipient %s", recipient.Pubkey)
+			return fmt.Errorf("no validated age encryption for recipient %s", displayPubkey(recipient.Pubkey))
 		}
 		ageKeyID, _, err := buildAndSaveAgeKey(ctx, recipient.Pubkey, recipient.Host, recipient.User, encrypted, repo, be, false)
 		if err != nil {
@@ -1157,7 +1158,7 @@ func matchingAgeKeyIDs(ageKeys []Recipient, desired []Recipient) ([]restic.ID, [
 	missing := make([]string, 0)
 	for pubkey := range desiredPubkeys {
 		if _, ok := found[pubkey]; !ok {
-			missing = append(missing, pubkey)
+			missing = append(missing, displayPubkey(pubkey))
 		}
 	}
 
@@ -1370,7 +1371,7 @@ func prepareSetRecipients(recipients []Recipient) ([]Recipient, map[string]Recip
 		}
 
 		if existing.Host != recipient.Host || existing.User != recipient.User {
-			return nil, nil, fmt.Errorf("conflicting entries for pubkey %s", recipient.Pubkey)
+			return nil, nil, fmt.Errorf("conflicting entries for pubkey %s", displayPubkey(recipient.Pubkey))
 		}
 	}
 
@@ -1658,11 +1659,11 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 
 			password, ageData, err := ageEncryptRandomKey(ctx, opts.ageProgram, recipient.Pubkey)
 			if err != nil {
-				return fmt.Errorf("failed to add key %s: %w", recipient.Pubkey, err)
+				return fmt.Errorf("failed to add key %s: %w", displayPubkey(recipient.Pubkey), err)
 			}
 			key, err := prepareAgeKey(recipient.Pubkey, recipient.Host, recipient.User, expectedMaster, encryptedAgePassword{password: password, data: ageData})
 			if err != nil {
-				return fmt.Errorf("failed to add key %s: %w", recipient.Pubkey, err)
+				return fmt.Errorf("failed to add key %s: %w", displayPubkey(recipient.Pubkey), err)
 			}
 			prepared[spec] = key
 		}
@@ -1823,7 +1824,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 			created, err = savePreparedAgeKey(ctx, repo, be, creation.prepared, true, opts.dryRun)
 		}
 		if err != nil {
-			return fmt.Errorf("failed to add key %s: %w", creation.recipient.Pubkey, err)
+			return fmt.Errorf("failed to add key %s: %w", displayPubkey(creation.recipient.Pubkey), err)
 		}
 
 		var verifiedRepo *repository.Repository
@@ -1835,11 +1836,11 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 						fmt.Fprintf(os.Stderr, "failed to remove unverified key %s: %v\n", id.Str(), cleanupErr)
 					}
 				}
-				return fmt.Errorf("failed to verify key %s: %w", creation.recipient.Pubkey, err)
+				return fmt.Errorf("failed to verify key %s: %w", displayPubkey(creation.recipient.Pubkey), err)
 			}
 		}
 
-		verbosef(opts.globalOptions, "%sAdd key %s for %s@%s\n", logPrefix, creation.recipient.Pubkey, creation.recipient.User, creation.recipient.Host)
+		verbosef(opts.globalOptions, "%sAdd key %s for %s@%s\n", logPrefix, displayPubkey(creation.recipient.Pubkey), creation.recipient.User, creation.recipient.Host)
 
 		if verifiedRepo != nil && creation.updatesExisting && creation.existing.ID == originalKeyID {
 			replacementRepo = verifiedRepo
@@ -1877,7 +1878,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 			continue
 		}
 
-		verbosef(opts.globalOptions, "%sRemove key %s for %s@%s\n", logPrefix, recipient.Pubkey, recipient.User, recipient.Host)
+		verbosef(opts.globalOptions, "%sRemove key %s for %s@%s\n", logPrefix, displayPubkey(recipient.Pubkey), recipient.User, recipient.Host)
 
 		if opts.dryRun {
 			continue
@@ -1887,9 +1888,9 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 			// An interrupt should stop the run and surface the cancellation
 			// rather than failing every remaining removal in turn.
 			if ctx.Err() != nil {
-				return fmt.Errorf("failed to remove key %s: %w", recipient.Pubkey, ctx.Err())
+				return fmt.Errorf("failed to remove key %s: %w", displayPubkey(recipient.Pubkey), ctx.Err())
 			}
-			fmt.Fprintf(os.Stderr, "failed to remove key %s: %v\n", recipient.Pubkey, err)
+			fmt.Fprintf(os.Stderr, "failed to remove key %s: %v\n", displayPubkey(recipient.Pubkey), err)
 			hasError = true
 		}
 	}
@@ -2171,20 +2172,10 @@ func ageEncryptRandomKey(ctx context.Context, ageProgram string, pubkey string) 
 
 	cmd := exec.CommandContext(ctx, ageProgram, "--encrypt", "--recipient", pubkey)
 	cmd.Stdin = bytes.NewReader(key)
-	cmd.WaitDelay = time.Second
 
-	out, err := cmd.Output()
+	out, err := runAge(ctx, cmd, "encrypt")
 	if err != nil {
-		if cerr := helperContextErr(ctx, "timeout exceeded while encrypting key with age"); cerr != nil {
-			return "", nil, cerr
-		}
-
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", nil, fmt.Errorf("%s", string(exitErr.Stderr))
-		}
-
-		return "", nil, fmt.Errorf("failed to encrypt key with age: %w", err)
+		return "", nil, err
 	}
 	if len(out) == 0 {
 		return "", nil, errors.New("age returned no encrypted data")
@@ -2196,23 +2187,65 @@ func ageEncryptRandomKey(ctx context.Context, ageProgram string, pubkey string) 
 func ageDecryptKey(ctx context.Context, ageProgram string, identityFile string, key []byte) (string, error) {
 	cmd := exec.CommandContext(ctx, ageProgram, "--decrypt", "--identity", identityFile)
 	cmd.Stdin = bytes.NewReader(key)
-	cmd.WaitDelay = time.Second
 
-	out, err := cmd.Output()
+	out, err := runAge(ctx, cmd, "decrypt")
 	if err != nil {
-		if cerr := helperContextErr(ctx, "timeout exceeded while decrypting key with age"); cerr != nil {
-			return "", cerr
-		}
-
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", fmt.Errorf("%s", string(exitErr.Stderr))
-		}
-
-		return "", fmt.Errorf("failed to decrypt key with age: %w", err)
+		return "", err
 	}
 
 	return hex.EncodeToString(out), nil
+}
+
+// runAge runs an age command and returns its stdout. On failure age's stderr
+// becomes the error; on success it is relayed, so warnings such as age's
+// post-quantum notice still reach the user.
+func runAge(ctx context.Context, cmd *exec.Cmd, verb string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = time.Second
+
+	if err := cmd.Run(); err != nil {
+		if cerr := helperContextErr(ctx, "timeout exceeded while "+verb+"ing key with age"); cerr != nil {
+			return nil, cerr
+		}
+
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && stderr.Len() > 0 {
+			return nil, fmt.Errorf("%s", stderr.String())
+		}
+
+		return nil, fmt.Errorf("failed to %s key with age: %w", verb, err)
+	}
+
+	forwardAgeStderr(stderr.String())
+
+	return stdout.Bytes(), nil
+}
+
+var forwardedAgeStderr = map[string]struct{}{}
+
+// forwardAgeStderr prints each distinct message once per process, so a command
+// that runs age for several recipients does not repeat the same warning.
+func forwardAgeStderr(text string) {
+	if text == "" {
+		return
+	}
+	if _, seen := forwardedAgeStderr[text]; seen {
+		return
+	}
+	forwardedAgeStderr[text] = struct{}{}
+	_, _ = io.WriteString(os.Stderr, text)
+}
+
+// displayPubkey shortens long recipients, such as the roughly 2000 character
+// post-quantum ones, for human-readable output.
+func displayPubkey(pubkey string) string {
+	const head, tail = 40, 10
+	if len(pubkey) <= 100 {
+		return pubkey
+	}
+	return pubkey[:head] + "[...]" + pubkey[len(pubkey)-tail:]
 }
 
 func readIdentityCommand(ctx context.Context, opts *globalOptions) (func(), error) {

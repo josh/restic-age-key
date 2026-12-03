@@ -1,0 +1,44 @@
+# The manual recovery pipeline documented in the README also works for a
+# post-quantum key, so it intentionally shells out to the same external programs.
+[!exec:bash] skip 'bash not installed'
+[!exec:jq] skip 'jq not installed'
+[!exec:base64] skip 'base64 not installed'
+[!exec:xxd] skip 'xxd not installed'
+
+env AGE_PQC_WARNINGS=
+exec print-file pq.pub
+capture-output PQ
+
+exec restic init --repo $WORK/repo --password-command 'print-file password.txt'
+
+exec restic-age-key add --repo $WORK/repo --password-command 'print-file password.txt' --recipient $PQ
+
+exec bash password-command.bash
+stdout [a-f0-9]{64}
+! stderr .
+
+exec restic check --repo $WORK/repo --password-command 'print-file password2.txt'
+! stderr .
+
+-- password.txt --
+secret
+
+-- pq.key --
+AGE-SECRET-KEY-PQ-1HC6FFM94KAN6WCTQRPCP0JFD88PY97MYY3GF2Z0388RUNZ9ZD7JQR0N8NJ
+
+-- pq.pub --
+age1pq1437yt7eqtzk8vg66e2694xuqrlu4d95rdd2vjdnksj0335nwe6sm3gxg83nzwnu324zq489sycs8ju5qekk0yrkmajw7s4u9s2m2p3mr4jrvku603yl0lz3npsqvyu4rcfwl4fm4aqdawvm7l0atx4yxy52k03ka2dg4deyvmqwynjl83r87gr7zqsef9j63gxdvj7gzsjscztqxqd5f3dt5mj7vmepvea96s2elj52vwqsv7qre0sgynwl5tqnyay28ljg3fu6hqfcpsc56xxkeejfwmw46jvsg4nn6zeunwlgcr8x3xeruvdyk4phnnjlhgzz8uynt2ste6uv6e0rjwnmrjp3depgz6fgfxkqrxhavsl93drh7yupzjan0dlr5w8nenvryvnhsqcqj864g8rgglazqz27scwv2dg9w9k4mmr7gd5eew4f9yw50lfzhf29l3e4h62ax3wp2jqeyw7t29wsnkxjp5xnjztn9rj5dl2u9m6zum6ufa8ugyw2gs4fu8w3w92ukxngu04kvv6e05mhuft9k0uqgzxcksmp2dcc8nqsavz7zd3ynamnne8u5p7r3598qayj0rw4rrk2fed8s888vwk5hzukwzzxzgz2639xq4l4es7z7y9kkpa9l42mpads6hehvv3zhvn90v36hauvnwdex25f45ecfwym97cptc3fjef6xt6hj0skr3qcqtf2uedpcqrm3p5gszsx2jfcxl6e6kxfnn52vznhpcfd2xtq6c3n7mhuvkkay4lepzngkuaqm5wvxu0mpv7fvw3klyupq7qss97sl05agaf5m2se7y9fs6frpzep7gkeq3ylv4mrgy24y23vtgyje9t2250shpzv8y9sl7vwsj2ycnkrxlcaujd6arrc7t97lv96qg49ywz9x98j3s6n8hdpnt4yvp0tupvhhg6h25mwp6kh7tsgkapgjz3590dn5nn09qg9edxqsy35jlhq296vyzgf3gqxkezcma9yygh8gp5q7rjzj8scyp5nwxe528zle047752czqajdf9r2r3qvsvqxdj5wsmvmf8x3enp5npqete45x98hhgzeuw5aggjglef8hm3ertfwnf5pn3pyyedpe9c656czgzgm5tg0u40333m5fty8dh2c5pnufwd23wzq04ktkm3vx0uzh0vaxylvqwrjm56j3gshvr5vx5escwv8y2gtsgr2n7r4tkvp5af0w79nm9q5ayvn70qvaf4rt8jjhd5xqq36ycgtkeuyq4rk9j62wwk29sengsdw7zvte2t2388mkpat5ycqxa6kagc3mdw5jyk6zw04nwfpnatqcfa9zsd3yga0t85d3dth0xp6nf6jqxj2r5wxgly38qlh47uqlkvyfplzkp8w5kzmmvdqdunkj8cz4rhz2why4tjpxx9j99skccqnc0nvw7k5j2le2mxn5qmzll3ja7erts632nkauvxq6mqx0pk2a4fp242q5wyyj3hzgyprj2q2hzs53kjlfsh23trwcsftnaasgv86vqls5yp4zagmp7gyzp2vjsdfrthxkq637k4urlp6833mh34c4kqrvxk5fsshf3998qszlqaer9hxeff9ddyx7lz65jeyhdtm4a40nnu2gg6arenn2x5ppy03fgcee9j8275hl5xpaf9g84pxw9xctwe8xnyvez2makgvxh8rtzfcegqekp3g0gmyprjytwxehmxeznr83qt2f7tg5e4upsmp8t8sxk9z3jwd3kzjxkchpufp52xed9l47mpwnstnv0ez3h8t3dkdeff0c92zewe0dgakfd0ny8efhq2j426kyj7tmj5tmm4j5t0m6hudpwud5r4acftq8tzjfjmzf5fcev5dxtyjx69me9hcequ4jhvzny73c0jqcgc90nkxl373zzj4mv04uj0jdsx8etwg
+-- password-command.bash --
+for key in "$WORK/repo/keys"/*; do
+  if ! grep --quiet "age-data" "$key"; then
+    continue
+  fi
+
+  jq --raw-output '."age-data"' <"$key" | \
+    base64 --decode | \
+    age --decrypt --identity "$WORK/pq.key" | \
+    xxd --plain --cols 64 | \
+    tee password2.txt
+  exit 0
+done
+exit 1

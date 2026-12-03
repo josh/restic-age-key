@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,17 +64,44 @@ func TestScript(t *testing.T) {
 			"json-del":       scriptJSONDel,
 		},
 		Condition: func(cond string) (bool, error) {
-			if cond == "root" {
+			switch cond {
+			case "root":
 				return os.Geteuid() == 0, nil
+			case "age-pqc":
+				return ageWarnsOnLegacyKeys(), nil
 			}
 			return false, fmt.Errorf("unknown condition %q", cond)
 		},
 		Setup: func(env *testscript.Env) error {
 			env.Setenv("RESTIC_CACHE_DIR", filepath.Join(env.WorkDir, ".restic-cache"))
+			// Most scripts use legacy X25519 keys and expect a quiet stderr.
+			env.Setenv("AGE_PQC_WARNINGS", "SILENCE_I_KNOW_ITS_NOT_SAFE")
 			return nil
 		},
 	})
 }
+
+// ageWarnsOnLegacyKeys reports whether the age on PATH is 1.4 or newer, which
+// warns about non-post-quantum keys and honors the AGE_PQC_* variables.
+var ageWarnsOnLegacyKeys = sync.OnceValue(func() bool {
+	out, err := exec.Command("age", "--version").Output()
+	if err != nil {
+		return false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(strings.TrimSpace(string(out)), "v"), ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor >= 4)
+})
 
 func fatalf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, format+"\n", args...)

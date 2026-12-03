@@ -23,6 +23,10 @@ jobs:
           - age_version: "1.3.2"
             restic_version: "0.20.0"
 
+          # upstream latest
+          - age_version: "1.4.0"
+            restic_version: "0.20.0"
+
     env:
       AGE_VERSION: "${{ matrix.age_version }}"
       RESTIC_VERSION: "${{ matrix.restic_version }}"
