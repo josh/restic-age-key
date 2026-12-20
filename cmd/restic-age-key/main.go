@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -782,7 +781,7 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 
 	expectedMaster := *repo.Key()
 	originalKeyID := repo.KeyID()
-	password, ageData, err := ageEncryptRandomKey(ctx, opts.ageProgram, opts.recipient)
+	password, ageData, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, opts.recipient)
 	if err != nil {
 		return err
 	}
@@ -1006,7 +1005,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		preflight[i].Host = host
 		preflight[i].User = user
 
-		password, data, err := ageEncryptRandomKey(ctx, opts.ageProgram, recipient.Pubkey)
+		password, data, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
 		if err != nil {
 			return fmt.Errorf("invalid age recipient %s: %w", displayPubkey(recipient.Pubkey), err)
 		}
@@ -1657,7 +1656,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 				continue
 			}
 
-			password, ageData, err := ageEncryptRandomKey(ctx, opts.ageProgram, recipient.Pubkey)
+			password, ageData, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
 			if err != nil {
 				return fmt.Errorf("failed to add key %s: %w", displayPubkey(recipient.Pubkey), err)
 			}
@@ -2095,7 +2094,7 @@ func readPasswordViaIdentityPreferring(ctx context.Context, repo *repository.Rep
 
 	var verifyErr error
 	for _, candidate := range candidates {
-		password, err := ageDecryptKey(ctx, opts.ageProgram, opts.identityFile, candidate.ageData)
+		password, err := ageDecryptKey(ctx, ageProgram{path: opts.ageProgram, identityFile: opts.identityFile}, candidate.ageData)
 		if err == nil {
 			if len(candidate.data) < crypto.CiphertextLength(0) {
 				if verifyErr == nil {
@@ -2120,7 +2119,7 @@ func readPasswordViaIdentityPreferring(ctx context.Context, repo *repository.Rep
 		if ctx.Err() != nil {
 			return "", restic.ID{}, err
 		}
-		if strings.Contains(err.Error(), "no identity matched any of the recipients") {
+		if errors.Is(err, ErrNoIdentityMatch) {
 			continue
 		}
 		if keyErr == nil {
@@ -2164,16 +2163,28 @@ func helperContextErr(ctx context.Context, timeoutMsg string) error {
 	}
 }
 
-func ageEncryptRandomKey(ctx context.Context, ageProgram string, pubkey string) (string, []byte, error) {
+// Age encrypts a key's password to one recipient and decrypts it again.
+// Decrypt returns an error matching ErrNoIdentityMatch when none of its
+// identities can open the data.
+type Age interface {
+	Encrypt(ctx context.Context, recipient string, plaintext []byte) ([]byte, error)
+	Decrypt(ctx context.Context, ciphertext []byte) ([]byte, error)
+}
+
+// ErrNoIdentityMatch is what an Age returns from Decrypt when it holds no
+// identity for the data.
+var ErrNoIdentityMatch = errors.New("no identity matched")
+
+// ageEncryptRandomKey makes a new key password and encrypts it to pubkey. The
+// password is the hex form of 32 random bytes, and those bytes are what age
+// encrypts, so a key written here opens with "age --decrypt | xxd -p".
+func ageEncryptRandomKey(ctx context.Context, age Age, pubkey string) (string, []byte, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return "", nil, fmt.Errorf("failed to generate random key: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, ageProgram, "--encrypt", "--recipient", pubkey)
-	cmd.Stdin = bytes.NewReader(key)
-
-	out, err := runAge(ctx, cmd, "encrypt")
+	out, err := age.Encrypt(ctx, pubkey, key)
 	if err != nil {
 		return "", nil, err
 	}
@@ -2184,58 +2195,13 @@ func ageEncryptRandomKey(ctx context.Context, ageProgram string, pubkey string) 
 	return hex.EncodeToString(key), out, nil
 }
 
-func ageDecryptKey(ctx context.Context, ageProgram string, identityFile string, key []byte) (string, error) {
-	cmd := exec.CommandContext(ctx, ageProgram, "--decrypt", "--identity", identityFile)
-	cmd.Stdin = bytes.NewReader(key)
-
-	out, err := runAge(ctx, cmd, "decrypt")
+func ageDecryptKey(ctx context.Context, age Age, key []byte) (string, error) {
+	out, err := age.Decrypt(ctx, key)
 	if err != nil {
 		return "", err
 	}
 
 	return hex.EncodeToString(out), nil
-}
-
-// runAge runs an age command and returns its stdout. On failure age's stderr
-// becomes the error; on success it is relayed, so warnings such as age's
-// post-quantum notice still reach the user.
-func runAge(ctx context.Context, cmd *exec.Cmd, verb string) ([]byte, error) {
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	cmd.WaitDelay = time.Second
-
-	if err := cmd.Run(); err != nil {
-		if cerr := helperContextErr(ctx, "timeout exceeded while "+verb+"ing key with age"); cerr != nil {
-			return nil, cerr
-		}
-
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && stderr.Len() > 0 {
-			return nil, fmt.Errorf("%s", stderr.String())
-		}
-
-		return nil, fmt.Errorf("failed to %s key with age: %w", verb, err)
-	}
-
-	forwardAgeStderr(stderr.String())
-
-	return stdout.Bytes(), nil
-}
-
-var forwardedAgeStderr = map[string]struct{}{}
-
-// forwardAgeStderr prints each distinct message once per process, so a command
-// that runs age for several recipients does not repeat the same warning.
-func forwardAgeStderr(text string) {
-	if text == "" {
-		return
-	}
-	if _, seen := forwardedAgeStderr[text]; seen {
-		return
-	}
-	forwardedAgeStderr[text] = struct{}{}
-	_, _ = io.WriteString(os.Stderr, text)
 }
 
 // displayPubkey shortens long recipients, such as the roughly 2000 character
