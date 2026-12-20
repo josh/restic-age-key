@@ -23,6 +23,7 @@ import (
 func TestMain(m *testing.M) {
 	testscript.Main(m, map[string]func(){
 		"restic-age-key": main,
+		"library":        libraryMain,
 
 		"print-file": printFileMain,
 		"hang":       hangMain,

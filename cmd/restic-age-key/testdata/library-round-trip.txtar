@@ -1,0 +1,69 @@
+# The public package and the command line read and write the same keys: a
+# repository the library creates opens with restic-age-key and restic, and the
+# library keeps the keys of one the command line created.
+env RESTIC_REPOSITORY=$WORK/repo
+env RESTIC_AGE_USER=alice
+env RESTIC_AGE_HOST=localhost
+
+# Nothing at the location yet: the library reports ErrNoRepository.
+exit-status missing.txt library keys key-a.txt
+cmp missing.txt status-10.txt
+exit-status missing.txt library set key-a.txt recipients-ab.json
+cmp missing.txt status-10.txt
+
+exec library init key-a.txt recipients-ab.json
+sort-lines stdout
+cmp stdout init-stdout.txt
+! stderr .
+
+# The command line and restic open what the library wrote, with either key.
+exec restic-age-key list --identity-file key-b.txt
+stdout 'age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4 +alice +library'
+stdout 'age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr +bob +library'
+
+exec restic-age-key password --identity-file key-a.txt --output password-a.txt
+exec restic snapshots --no-cache --password-file password-a.txt
+! stderr .
+
+# The library reads the command line's own view of the keys.
+exec library keys key-a.txt
+stdout 'age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4 alice@library current$'
+stdout 'age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr bob@library$'
+
+# The same list again writes nothing.
+exec library set key-a.txt recipients-ab.json
+! stdout .
+! stderr .
+
+# A key restic-age-key added is one the library removes when it is not listed.
+exec restic-age-key add --identity-file key-a.txt --recipient age1nhvych745svayfxt0gj2gfm8auczeekq2mnpkx90mqtm9vqu3pxqpe3ak5
+exec library set key-a.txt recipients-a.json
+sort-lines stdout
+cmp stdout set-stdout.txt
+
+exec restic-age-key list --identity-file key-a.txt
+stdout 'age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4'
+! stdout 'age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr'
+! stdout 'age1nhvych745svayfxt0gj2gfm8auczeekq2mnpkx90mqtm9vqu3pxqpe3ak5'
+
+-- status-10.txt --
+10
+-- key-a.txt --
+AGE-SECRET-KEY-1VYLVW0ECH8CVFEKQUSDCSWR6URU6ZWVFH245PHW5TSSE9V676DTSFHL5E7
+-- key-b.txt --
+AGE-SECRET-KEY-1GSCR445N7JFSESARCN42GDQ4LLD8TJHF8MQW9594ZNKJXXSLJ2RQ5EM8VP
+-- recipients-ab.json --
+[
+  {"pubkey": "age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4", "user": "alice", "host": "library"},
+  {"pubkey": "age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr", "user": "bob", "host": "library"}
+]
+-- recipients-a.json --
+[
+  {"pubkey": "age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4", "user": "alice", "host": "library"}
+]
+-- init-stdout.txt --
+added age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr bob@library
+added age1yyc2s8dmtv4ljvsfjd8lmqgua97fwz20t0t8wgq02cjz4va86gxqcc9lw4 alice@library
+-- set-stdout.txt --
+removed age1ljvnfh04dyagjkpt6z8zrgw3vlthhy4g0vtug709gmh764rj2vgqdx84qr bob@library
+removed age1nhvych745svayfxt0gj2gfm8auczeekq2mnpkx90mqtm9vqu3pxqpe3ak5 alice@localhost

@@ -143,6 +143,9 @@ func (r *Repo) IdentityPassword(ctx context.Context, age Age, preferred map[stri
 	listErr := repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
 		data, err := repo.LoadRaw(ctx, restic.KeyFile, id)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if keyErr == nil {
 				keyErr = err
 			}
@@ -150,7 +153,7 @@ func (r *Repo) IdentityPassword(ctx context.Context, age Age, preferred map[stri
 			return nil
 		}
 
-		var key AgeKey
+		var key ageKey
 		if err := json.Unmarshal(data, &key); err != nil {
 			return nil
 		}

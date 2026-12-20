@@ -91,7 +91,7 @@ func CreateRepository(ctx context.Context, o *Options, recipients []Recipient, e
 	if err != nil {
 		return restic.ID{}, nil, keyError(first.Pubkey, err)
 	}
-	var firstFields AgeKey
+	var firstFields ageKey
 	if err := json.Unmarshal(firstData, &firstFields); err != nil {
 		return restic.ID{}, nil, keyError(first.Pubkey, err)
 	}

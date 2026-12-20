@@ -4,9 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
-
-	"github.com/josh/restic-api/api/errors"
 )
 
 // Age encrypts a key's password to one recipient and decrypts it again.
@@ -31,6 +30,10 @@ type EncryptedPassword struct {
 // password is the hex form of 32 random bytes, and those bytes are what age
 // encrypts, so a key written here opens with "age --decrypt | xxd -p".
 func EncryptPassword(ctx context.Context, age Age, pubkey string) (EncryptedPassword, error) {
+	// An Age need not watch ctx, so do not start work it would ignore.
+	if err := ctx.Err(); err != nil {
+		return EncryptedPassword{}, err
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return EncryptedPassword{}, fmt.Errorf("failed to generate random key: %w", err)
@@ -48,6 +51,9 @@ func EncryptPassword(ctx context.Context, age Age, pubkey string) (EncryptedPass
 }
 
 func decryptPassword(ctx context.Context, age Age, data []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	out, err := age.Decrypt(ctx, data)
 	if err != nil {
 		return "", err

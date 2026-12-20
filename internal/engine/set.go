@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"sort"
 	"time"
@@ -142,7 +143,7 @@ func inspectSetKeys(ctx context.Context, repo *repository.Repository) (setKeyInv
 			return fmt.Errorf("failed to load key %s: %w", id.Str(), err)
 		}
 
-		var key AgeKey
+		var key ageKey
 		if err := json.Unmarshal(data, &key); err != nil {
 			return fmt.Errorf("failed to parse key %s: %w", id.Str(), err)
 		}
@@ -325,7 +326,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		if needsPreparation {
 			unlockLocked()
 			if attempt+1 >= maxPlanAttempts {
-				return result, errors.New("repository keys changed while preparing set; retry command")
+				return result, errors.New("repository keys changed while preparing set; retry")
 			}
 			continue
 		}
@@ -358,7 +359,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 			}
 			key, ok := prepared[recipientKeySpec(recipient)]
 			if !ok {
-				return result, errors.New("repository keys changed while preparing set; retry command")
+				return result, errors.New("repository keys changed while preparing set; retry")
 			}
 			keysToCreate = append(keysToCreate, setKeyCreation{
 				recipient: recipient,
@@ -470,7 +471,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		}
 	}
 
-	hasError := false
+	var failures []error
 	repoForRemoval := repo
 	blockedKeyID := restic.ID{}
 
@@ -480,7 +481,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 			r.opts.logf(LevelWarn, "Additions were staged. The current key was retained.")
 		}
 		r.opts.logf(LevelWarn, "Re-run set using a retained recipient's identity to verify access before removing it.")
-		hasError = true
+		failures = append(failures, errCurrentKey)
 		blockedKeyID = originalKeyID
 	} else if removesCurrentKey && !dryRun {
 		if replacementRepo == nil {
@@ -496,8 +497,8 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		if existing.ID == blockedKeyID {
 			if !cannotRemoveCurrent {
 				r.opts.logf(LevelWarn, "Error: refusing to remove key currently used to access repository")
+				failures = append(failures, errCurrentKey)
 			}
-			hasError = true
 			continue
 		}
 
@@ -514,7 +515,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 				return result, fmt.Errorf("failed to remove key %s: %w", DisplayPubkey(existing.Pubkey), ctx.Err())
 			}
 			r.opts.logf(LevelWarn, "failed to remove key %s: %v", DisplayPubkey(existing.Pubkey), err)
-			hasError = true
+			failures = append(failures, fmt.Errorf("failed to remove key %s: %w", DisplayPubkey(existing.Pubkey), err))
 			continue
 		}
 		result.Removed = append(result.Removed, KeyInfo{
@@ -527,8 +528,8 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		})
 	}
 
-	if hasError {
-		return result, errors.New("failed to set keys")
+	if len(failures) > 0 {
+		return result, &SetError{Reasons: failures}
 	}
 	if wantFinal && !dryRun {
 		finalInventory, err := inspectSetKeys(ctx, repo)
@@ -545,3 +546,17 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 
 	return result, nil
 }
+
+// errCurrentKey is why set keeps the key the repository was opened with.
+var errCurrentKey = stderrors.New("refusing to remove key currently used to access repository")
+
+// SetError is a set that wrote what it could but left keys it should have
+// removed. Its message is the command line's; Reasons says what went wrong,
+// for callers that print nothing else.
+type SetError struct {
+	Reasons []error
+}
+
+func (e *SetError) Error() string { return "failed to set keys" }
+
+func (e *SetError) Unwrap() []error { return e.Reasons }

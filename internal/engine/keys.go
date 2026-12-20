@@ -16,8 +16,8 @@ import (
 	"github.com/josh/restic-api/api/restic"
 )
 
-// AgeKey is a restic key file with the age fields this program adds.
-type AgeKey struct {
+// ageKey is a restic key file with the age fields this program adds.
+type ageKey struct {
 	Created  time.Time `json:"created"`
 	Username string    `json:"username"`
 	Hostname string    `json:"hostname"`
@@ -70,7 +70,7 @@ func prepareAgeKey(recipient, host, user string, master crypto.Key, encrypted En
 		return preparedAgeKey{}, fmt.Errorf("failed to calibrate crypto parameters: %w", err)
 	}
 
-	newkey := &AgeKey{
+	newkey := &ageKey{
 		Created: time.Now(),
 		KDF:     "scrypt",
 		N:       params.N,
@@ -297,11 +297,14 @@ func (r *Repo) ListKeys(ctx context.Context, lock bool) ([]KeyInfo, error) {
 	err := r.repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
 		data, err := r.repo.LoadRaw(ctx, restic.KeyFile, id)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			r.opts.logf(LevelWarn, "LoadKey() failed: %v", err)
 			return nil
 		}
 
-		k := &AgeKey{}
+		k := &ageKey{}
 		err = json.Unmarshal(data, k)
 		if err != nil {
 			r.opts.logf(LevelWarn, "LoadKey() failed: %v", err)
@@ -426,7 +429,7 @@ func Inspect(ctx context.Context, o *Options, loadAgeKeys bool) (State, error) {
 			return fmt.Errorf("failed to load key %s: %w", id.Str(), err)
 		}
 
-		var key AgeKey
+		var key ageKey
 		if err := json.Unmarshal(data, &key); err != nil {
 			return fmt.Errorf("failed to parse key %s: %w", id.Str(), err)
 		}

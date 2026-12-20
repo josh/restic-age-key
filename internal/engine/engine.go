@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -57,13 +58,8 @@ func (o *Options) backendErrorLog(msg string, args ...any) {
 	o.logf(LevelWarn, msg, args...)
 }
 
-// DisplayLocation is the repository location with any password removed.
-func (o *Options) DisplayLocation() string {
-	return location.StripPassword(o.Backends, o.Repo)
-}
-
 // ErrNoRepository reports that nothing exists at the location yet.
-var ErrNoRepository = errors.New("repository does not exist")
+var ErrNoRepository = stderrors.New("repository does not exist")
 
 // noRepositoryError marks a backend's own report that the repository does
 // not exist, which restic gives a different error value, as ErrNoRepository.
@@ -111,11 +107,6 @@ func Open(ctx context.Context, o *Options) (*Repo, error) {
 // Close closes the backend.
 func (r *Repo) Close() error {
 	return r.be.Close()
-}
-
-// Password is the password of the key OpenKey loaded.
-func (r *Repo) Password() string {
-	return r.password
 }
 
 func createOrOpenBackend(ctx context.Context, o *Options, create bool) (backend.Backend, error) {
