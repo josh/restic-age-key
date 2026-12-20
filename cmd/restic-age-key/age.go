@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/josh/restic-age-key/internal/engine"
 )
 
-// ageProgram is Age by running the age program, which plugin identities such
+// ageProgram is engine.Age by running the age program, which plugin identities such
 // as hardware keys need.
 type ageProgram struct {
 	path         string
@@ -30,7 +32,7 @@ func (a ageProgram) Decrypt(ctx context.Context, ciphertext []byte) ([]byte, err
 	cmd.Stdin = bytes.NewReader(ciphertext)
 	out, err := runAge(ctx, cmd, "decrypt")
 	if err != nil && strings.Contains(err.Error(), "no identity matched any of the recipients") {
-		return nil, fmt.Errorf("%w: %v", ErrNoIdentityMatch, err)
+		return nil, fmt.Errorf("%w: %v", engine.ErrNoIdentityMatch, err)
 	}
 	return out, err
 }

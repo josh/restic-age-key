@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/josh/restic-age-key/internal/engine"
 	"github.com/josh/restic-api/api/backend"
 	"github.com/josh/restic-api/api/backend/all"
 	"github.com/josh/restic-api/api/backend/location"
@@ -431,7 +432,7 @@ func main() {
 // tell a missing repository from a locked one or a bad password.
 func exitCode(err error) int {
 	switch {
-	case errors.Is(err, ErrNoRepository):
+	case errors.Is(err, engine.ErrNoRepository):
 		return 10
 	case repository.IsAlreadyLocked(err):
 		return 11
@@ -447,7 +448,7 @@ func exitCode(err error) int {
 // engineOptions describes the repository the way the engine takes it. The
 // rclone program travels as the rclone.program option, so -o rclone.program
 // still overrides --rclone-program.
-func (opts globalOptions) engineOptions() *Options {
+func (opts globalOptions) engineOptions() *engine.Options {
 	extended := maps.Clone(opts.Extended)
 	if extended == nil {
 		extended = options.Options{}
@@ -457,15 +458,15 @@ func (opts globalOptions) engineOptions() *Options {
 	}
 
 	quiet := opts.Quiet
-	return &Options{
+	return &engine.Options{
 		Repo:      opts.Repo,
 		Backends:  opts.Backends,
 		Extended:  extended,
 		Transport: opts.TransportOptions,
 		Limits:    opts.Limits,
 		RetryLock: opts.RetryLock,
-		Log: func(level Level, msg string) {
-			if level == LevelInfo && quiet {
+		Log: func(level engine.Level, msg string) {
+			if level == engine.LevelInfo && quiet {
 				return
 			}
 			fmt.Fprintln(os.Stderr, msg)
@@ -526,7 +527,7 @@ func runKeyList(ctx context.Context, opts commonOptions) error {
 
 		rows = append(rows, []string{
 			currentMarker + key.ID.Str(),
-			DisplayPubkey(key.Pubkey),
+			engine.DisplayPubkey(key.Pubkey),
 			key.User,
 			key.Host,
 			key.Created.Local().Format(global.TimeFormat),
@@ -563,7 +564,7 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 		return errors.Fatal("Please specify recipient (--recipient)")
 	}
 
-	id, err := r.AddKey(ctx, ageProgram{path: opts.ageProgram}, Recipient{Pubkey: opts.recipient, Host: opts.host, User: opts.user}, opts.dryRun)
+	id, err := r.AddKey(ctx, ageProgram{path: opts.ageProgram}, engine.Recipient{Pubkey: opts.recipient, Host: opts.host, User: opts.user}, opts.dryRun)
 	if err != nil {
 		return err
 	}
@@ -626,12 +627,12 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		return err
 	}
 
-	pol, err := ParsePolynomial(opts.chunkerPolynomial)
+	pol, err := engine.ParsePolynomial(opts.chunkerPolynomial)
 	if err != nil {
 		return fmt.Errorf("failed to get chunker polynomial: %w", err)
 	}
 
-	var recipients []Recipient
+	var recipients []engine.Recipient
 	if opts.recipientsFile != "" {
 		recipients, err = readRecipientsFile(opts.recipientsFile)
 		if err != nil {
@@ -642,7 +643,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 			return errors.Fatal("Recipients file contains no recipients")
 		}
 
-		recipients, _, err = PrepareRecipients(recipients)
+		recipients, _, err = engine.PrepareRecipients(recipients)
 		if err != nil {
 			return errors.Fatalf("Invalid recipients file: %v", err)
 		}
@@ -650,7 +651,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 
 	var inspectErr error
 	if opts.ifNotExists {
-		state, err := Inspect(ctx, opts.engineOptions(), opts.recipientsFile == "")
+		state, err := engine.Inspect(ctx, opts.engineOptions(), opts.recipientsFile == "")
 		if err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -679,9 +680,9 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					// Both ways of reporting key IDs describe the requested
 					// recipient, so a repository without it is an error either
 					// way rather than a listing of unrelated keys.
-					ids, missing := matchingAgeKeyIDs(state.AgeKeys, []Recipient{{Pubkey: opts.recipient}})
+					ids, missing := matchingAgeKeyIDs(state.AgeKeys, []engine.Recipient{{Pubkey: opts.recipient}})
 					if len(missing) > 0 {
-						return fmt.Errorf("recipient %s is not present in the existing repository", DisplayPubkey(opts.recipient))
+						return fmt.Errorf("recipient %s is not present in the existing repository", engine.DisplayPubkey(opts.recipient))
 					}
 					existingKeyIDs = ids
 
@@ -699,7 +700,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					// The initial inspection skipped the keys because set was
 					// about to rewrite them; read the reconciled set instead of
 					// reporting a shape without ageKeyIds.
-					reconciled, err := Inspect(ctx, opts.engineOptions(), true)
+					reconciled, err := engine.Inspect(ctx, opts.engineOptions(), true)
 					if err != nil {
 						return err
 					}
@@ -730,9 +731,9 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 
 	preflight := recipients
 	if opts.recipientsFile == "" {
-		preflight = []Recipient{{Pubkey: opts.recipient}}
+		preflight = []engine.Recipient{{Pubkey: opts.recipient}}
 	}
-	encryptedPasswords := make(map[string]EncryptedPassword, len(preflight))
+	encryptedPasswords := make(map[string]engine.EncryptedPassword, len(preflight))
 	for i, recipient := range preflight {
 		host := recipient.Host
 		if host == "" {
@@ -752,9 +753,9 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		preflight[i].Host = host
 		preflight[i].User = user
 
-		encrypted, err := EncryptPassword(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
+		encrypted, err := engine.EncryptPassword(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
 		if err != nil {
-			return fmt.Errorf("invalid age recipient %s: %w", DisplayPubkey(recipient.Pubkey), err)
+			return fmt.Errorf("invalid age recipient %s: %w", engine.DisplayPubkey(recipient.Pubkey), err)
 		}
 		encryptedPasswords[recipient.Pubkey] = encrypted
 	}
@@ -764,13 +765,13 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 	}
 
 	if pol == nil {
-		pol, err = RandomPolynomial()
+		pol, err = engine.RandomPolynomial()
 		if err != nil {
 			return fmt.Errorf("failed to get chunker polynomial: %w", err)
 		}
 	}
 
-	repoID, keys, err := CreateRepository(ctx, opts.engineOptions(), preflight, encryptedPasswords, pol, opts.recipientsFile != "")
+	repoID, keys, err := engine.CreateRepository(ctx, opts.engineOptions(), preflight, encryptedPasswords, pol, opts.recipientsFile != "")
 	if err != nil {
 		return err
 	}
@@ -832,7 +833,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 		return errors.Fatalf("Unable to read recipients file: %v", err)
 	}
 
-	setRecipients, desiredByPubkey, err := PrepareRecipients(setRecipients)
+	setRecipients, desiredByPubkey, err := engine.PrepareRecipients(setRecipients)
 	if err != nil {
 		return errors.Fatalf("Invalid recipients file: %v", err)
 	}
@@ -845,7 +846,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 		_ = r.Close()
 	}()
 
-	result, err := r.SetRecipients(ctx, ageProgram{path: opts.ageProgram}, setRecipients, Recipient{Host: opts.host, User: opts.user}, opts.dryRun, opts.output != "")
+	result, err := r.SetRecipients(ctx, ageProgram{path: opts.ageProgram}, setRecipients, engine.Recipient{Host: opts.host, User: opts.user}, opts.dryRun, opts.output != "")
 	if err != nil {
 		return err
 	}
@@ -863,7 +864,7 @@ func runKeySet(ctx context.Context, opts setOptions) error {
 	return nil
 }
 
-func matchingAgeKeyIDs(ageKeys []Recipient, desired []Recipient) ([]restic.ID, []string) {
+func matchingAgeKeyIDs(ageKeys []engine.Recipient, desired []engine.Recipient) ([]restic.ID, []string) {
 	desiredPubkeys := make(map[string]struct{}, len(desired))
 	for _, recipient := range desired {
 		desiredPubkeys[recipient.Pubkey] = struct{}{}
@@ -882,7 +883,7 @@ func matchingAgeKeyIDs(ageKeys []Recipient, desired []Recipient) ([]restic.ID, [
 	missing := make([]string, 0)
 	for pubkey := range desiredPubkeys {
 		if _, ok := found[pubkey]; !ok {
-			missing = append(missing, DisplayPubkey(pubkey))
+			missing = append(missing, engine.DisplayPubkey(pubkey))
 		}
 	}
 
@@ -994,13 +995,13 @@ func sameFilePath(pathA, pathB string) (bool, error) {
 	return false, nil
 }
 
-func readRecipientsFile(path string) ([]Recipient, error) {
+func readRecipientsFile(path string) ([]engine.Recipient, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 
-	var recipients []Recipient
+	var recipients []engine.Recipient
 	err = json.Unmarshal(data, &recipients)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse recipients file as JSON: %w", err)
@@ -1015,7 +1016,7 @@ func readRecipientsFile(path string) ([]Recipient, error) {
 // readPasswordViaIdentityPreferring runs the identity command if there is one,
 // then decrypts a key's password with the identity file, trying keys for the
 // preferred public keys first.
-func readPasswordViaIdentityPreferring(ctx context.Context, r *Repo, opts globalOptions, preferredPubkeys map[string]Recipient) (string, restic.ID, error) {
+func readPasswordViaIdentityPreferring(ctx context.Context, r *engine.Repo, opts globalOptions, preferredPubkeys map[string]engine.Recipient) (string, restic.ID, error) {
 	closeIdentityCommand, err := readIdentityCommand(ctx, &opts)
 	if err != nil {
 		return "", restic.ID{}, fmt.Errorf("Resolving identity failed: %w", err) //nolint:staticcheck // matches restic's capitalized message
@@ -1030,7 +1031,7 @@ func readPasswordViaIdentityPreferring(ctx context.Context, r *Repo, opts global
 }
 
 func readPasswordViaIdentity(ctx context.Context, opts passwordOptions) (string, error) {
-	r, err := Open(ctx, opts.engineOptions())
+	r, err := engine.Open(ctx, opts.engineOptions())
 	if err != nil {
 		return "", err
 	}
@@ -1199,12 +1200,12 @@ func readPasswordFromCommand(ctx context.Context, passwordCommand string) (strin
 	return password, nil
 }
 
-func openRepositoryWithPassword(ctx context.Context, opts commonOptions) (*Repo, error) {
+func openRepositoryWithPassword(ctx context.Context, opts commonOptions) (*engine.Repo, error) {
 	return openRepositoryWithPasswordPreferring(ctx, opts, nil)
 }
 
-func openRepositoryWithPasswordPreferring(ctx context.Context, opts commonOptions, preferredPubkeys map[string]Recipient) (*Repo, error) {
-	r, err := Open(ctx, opts.engineOptions())
+func openRepositoryWithPasswordPreferring(ctx context.Context, opts commonOptions, preferredPubkeys map[string]engine.Recipient) (*engine.Repo, error) {
+	r, err := engine.Open(ctx, opts.engineOptions())
 	if err != nil {
 		return nil, err
 	}
