@@ -1,38 +1,29 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/josh/restic-api/api/backend"
 	"github.com/josh/restic-api/api/backend/all"
-	"github.com/josh/restic-api/api/backend/limiter"
 	"github.com/josh/restic-api/api/backend/location"
-	"github.com/josh/restic-api/api/backend/logger"
-	"github.com/josh/restic-api/api/backend/rclone"
-	"github.com/josh/restic-api/api/backend/retry"
-	"github.com/josh/restic-api/api/backend/sema"
 	"github.com/josh/restic-api/api/errors"
 	"github.com/josh/restic-api/api/global"
+	"github.com/josh/restic-api/api/options"
 	"github.com/josh/restic-api/api/repository"
-	"github.com/josh/restic-api/api/repository/crypto"
 	"github.com/josh/restic-api/api/restic"
 	"github.com/josh/restic-api/api/textfile"
-	"github.com/restic/chunker"
 	"github.com/spf13/cobra"
 )
 
@@ -440,7 +431,7 @@ func main() {
 // tell a missing repository from a locked one or a bad password.
 func exitCode(err error) int {
 	switch {
-	case errors.Is(err, global.ErrNoRepository):
+	case errors.Is(err, ErrNoRepository):
 		return 10
 	case repository.IsAlreadyLocked(err):
 		return 11
@@ -453,33 +444,38 @@ func exitCode(err error) int {
 	}
 }
 
-type AgeKey struct {
-	Created  time.Time `json:"created"`
-	Username string    `json:"username"`
-	Hostname string    `json:"hostname"`
+// engineOptions describes the repository the way the engine takes it. The
+// rclone program travels as the rclone.program option, so -o rclone.program
+// still overrides --rclone-program.
+func (opts globalOptions) engineOptions() *Options {
+	extended := maps.Clone(opts.Extended)
+	if extended == nil {
+		extended = options.Options{}
+	}
+	if _, ok := extended["rclone.program"]; !ok {
+		extended["rclone.program"] = opts.rcloneProgram
+	}
 
-	KDF  string `json:"kdf"`
-	N    int    `json:"N"`
-	R    int    `json:"r"`
-	P    int    `json:"p"`
-	Salt []byte `json:"salt"`
-	Data []byte `json:"data"`
-
-	AgePubkey string `json:"age-pubkey"`
-	AgeData   []byte `json:"age-data"`
-}
-
-type Recipient struct {
-	ID     restic.ID
-	Pubkey string `json:"pubkey"`
-	Host   string `json:"host"`
-	User   string `json:"user"`
+	quiet := opts.Quiet
+	return &Options{
+		Repo:      opts.Repo,
+		Backends:  opts.Backends,
+		Extended:  extended,
+		Transport: opts.TransportOptions,
+		Limits:    opts.Limits,
+		RetryLock: opts.RetryLock,
+		Log: func(level Level, msg string) {
+			if level == LevelInfo && quiet {
+				return
+			}
+			fmt.Fprintln(os.Stderr, msg)
+		},
+	}
 }
 
 type ListKey struct {
 	IsCurrent bool   `json:"current"`
 	ID        string `json:"id"`
-	ShortID   string `json:"-"`
 	AgePubkey string `json:"agePubkey"`
 	Username  string `json:"userName"`
 	Hostname  string `json:"hostName"`
@@ -491,66 +487,32 @@ func runKeyList(ctx context.Context, opts commonOptions) error {
 		return err
 	}
 
-	repo, be, _, err := openRepositoryWithPassword(ctx, opts)
+	r, err := openRepositoryWithPassword(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = be.Close()
+		_ = r.Close()
 	}()
 
-	// restic's key list holds a non-exclusive lock so a concurrent writer cannot
-	// remove a key midway through the listing. --no-lock skips it, which is what
-	// makes listing a read-only repository possible.
-	if !opts.NoLock {
-		unlock, lockedCtx, err := repository.LockRepo(ctx, repo, false, opts.RetryLock, lockRetryLog, backendErrorLog)
-		if err != nil {
-			return fmt.Errorf("failed to lock repository: %w", err)
-		}
-		defer unlock()
-		ctx = lockedCtx
-	}
-
-	var keys []ListKey
-
-	currentKeyID := repo.KeyID()
-	currentKeyIDStr := currentKeyID.String()
-
-	err = repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
-		data, err := repo.LoadRaw(ctx, restic.KeyFile, id)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "LoadKey() failed: %v\n", err)
-			return nil
-		}
-
-		k := &AgeKey{}
-		err = json.Unmarshal(data, k)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "LoadKey() failed: %v\n", err)
-			return nil
-		}
-
-		idStr := id.String()
-		isCurrent := idStr == currentKeyIDStr
-
-		keys = append(keys, ListKey{
-			ID:        idStr,
-			ShortID:   id.Str(),
-			IsCurrent: isCurrent,
-			AgePubkey: k.AgePubkey,
-			Username:  k.Username,
-			Hostname:  k.Hostname,
-			Created:   k.Created.Local().Format(global.TimeFormat),
-		})
-
-		return nil
-	})
+	keys, err := r.ListKeys(ctx, !opts.NoLock)
 	if err != nil {
-		return fmt.Errorf("failed to list repository files: %w", err)
+		return err
 	}
 
 	if opts.JSON {
-		return json.NewEncoder(os.Stdout).Encode(keys)
+		var out []ListKey
+		for _, key := range keys {
+			out = append(out, ListKey{
+				ID:        key.ID.String(),
+				IsCurrent: key.Current,
+				AgePubkey: key.Pubkey,
+				Username:  key.User,
+				Hostname:  key.Host,
+				Created:   key.Created.Local().Format(global.TimeFormat),
+			})
+		}
+		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 
 	headers := []string{" ID", "Age Pubkey", "User", "Host", "Created"}
@@ -558,190 +520,22 @@ func runKeyList(ctx context.Context, opts commonOptions) error {
 
 	for _, key := range keys {
 		currentMarker := " "
-		if key.IsCurrent {
+		if key.Current {
 			currentMarker = "*"
 		}
 
-		markedID := currentMarker + key.ShortID
-
-		row := []string{
-			markedID,
-			displayPubkey(key.AgePubkey),
-			key.Username,
-			key.Hostname,
-			key.Created,
-		}
-		rows = append(rows, row)
+		rows = append(rows, []string{
+			currentMarker + key.ID.Str(),
+			DisplayPubkey(key.Pubkey),
+			key.User,
+			key.Host,
+			key.Created.Local().Format(global.TimeFormat),
+		})
 	}
 
 	printTable(headers, rows)
 
 	return nil
-}
-
-type preparedAgeKey struct {
-	id       restic.ID
-	raw      []byte
-	password string
-}
-
-type encryptedAgePassword struct {
-	password string
-	data     []byte
-}
-
-var calibratedParams *crypto.Params
-
-func calibrateParams() (crypto.Params, error) {
-	if calibratedParams == nil {
-		params, err := crypto.Calibrate(500*time.Millisecond, 60)
-		if err != nil {
-			return crypto.Params{}, err
-		}
-		calibratedParams = &params
-	}
-	return *calibratedParams, nil
-}
-
-func prepareAgeKey(recipient, host, user string, master crypto.Key, encrypted encryptedAgePassword) (preparedAgeKey, error) {
-	params, err := calibrateParams()
-	if err != nil {
-		return preparedAgeKey{}, fmt.Errorf("failed to calibrate crypto parameters: %w", err)
-	}
-
-	newkey := &AgeKey{
-		Created: time.Now(),
-		KDF:     "scrypt",
-		N:       params.N,
-		R:       params.R,
-		P:       params.P,
-	}
-
-	newkey.Hostname = host
-	if newkey.Hostname == "" {
-		return preparedAgeKey{}, errors.New("hostname is empty")
-	}
-
-	newkey.Username = user
-	if newkey.Username == "" {
-		return preparedAgeKey{}, errors.New("username is empty")
-	}
-
-	newkey.Salt, err = crypto.NewSalt()
-	if err != nil {
-		return preparedAgeKey{}, fmt.Errorf("failed to generate new salt: %w", err)
-	}
-
-	newkey.AgePubkey = recipient
-	newkey.AgeData = encrypted.data
-
-	userKey, err := crypto.KDF(params, newkey.Salt, encrypted.password)
-	if err != nil {
-		return preparedAgeKey{}, fmt.Errorf("failed to generate key from password: %w", err)
-	}
-
-	buf, err := json.Marshal(&master)
-	if err != nil {
-		return preparedAgeKey{}, fmt.Errorf("failed to marshal repository key: %w", err)
-	}
-
-	nonce := crypto.NewRandomNonce()
-	ciphertext := make([]byte, 0, crypto.CiphertextLength(len(buf)))
-	ciphertext = append(ciphertext, nonce...)
-	ciphertext = userKey.Seal(ciphertext, nonce, buf, nil)
-	newkey.Data = ciphertext
-
-	buf, err = json.Marshal(newkey)
-	if err != nil {
-		return preparedAgeKey{}, fmt.Errorf("failed to marshal new key: %w", err)
-	}
-
-	return preparedAgeKey{
-		id:       restic.Hash(buf),
-		raw:      buf,
-		password: encrypted.password,
-	}, nil
-}
-
-func savePreparedAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, key preparedAgeKey, adoptExisting, dryRun bool) (bool, error) {
-	if dryRun {
-		return false, nil
-	}
-
-	h := backend.Handle{Type: backend.KeyFile, Name: key.id.String()}
-
-	if adoptExisting {
-		// Probe with Stat rather than Load: the retry backend treats a missing
-		// file as permanent for Stat only, so a Load here would retry and log
-		// on the common path where the key does not exist yet.
-		_, err := be.Stat(ctx, h)
-		switch {
-		case err == nil:
-			adopted, err := adoptExistingAgeKey(ctx, repo, be, key)
-			if err != nil || adopted {
-				return false, err
-			}
-		case be.IsNotExist(err):
-		default:
-			return false, fmt.Errorf("failed to check key before saving: %w", err)
-		}
-	}
-
-	if err := be.Save(ctx, h, backend.NewByteReader(key.raw, be.Hasher())); err != nil {
-		cleanupErr := cleanupUnverifiedKey(ctx, repo, be, key.id)
-		if cleanupErr != nil {
-			return false, fmt.Errorf("failed to save key to backend: %v; failed to remove it: %w", err, cleanupErr)
-		}
-		return false, fmt.Errorf("failed to save key to backend: %w", err)
-	}
-
-	return true, nil
-}
-
-// adoptExistingAgeKey inspects a key file that already carries the expected ID.
-// It reports whether that file can be kept as-is; a corrupt file is removed so
-// the caller can write it again.
-func adoptExistingAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, key preparedAgeKey) (bool, error) {
-	saved, err := repo.LoadRaw(ctx, restic.KeyFile, key.id)
-	switch {
-	case err == nil:
-		if !bytes.Equal(saved, key.raw) {
-			return false, errors.New("existing key differs from expected content")
-		}
-		return true, nil
-	case errors.Is(err, restic.ErrInvalidData):
-		if err := repository.RemoveKey(ctx, repo, key.id); err != nil && !be.IsNotExist(err) {
-			return false, fmt.Errorf("failed to remove corrupt key: %w", err)
-		}
-		return false, nil
-	case be.IsNotExist(err):
-		return false, nil
-	default:
-		return false, fmt.Errorf("failed to check key before saving: %w", err)
-	}
-}
-
-func buildAndSaveAgeKey(ctx context.Context, recipient, host, user string, encrypted encryptedAgePassword, repo *repository.Repository, be backend.Backend, dryRun bool) (restic.ID, string, error) {
-	if repo.Key() == nil {
-		return restic.ID{}, "", errors.New("repo master key not loaded")
-	}
-
-	key, err := prepareAgeKey(recipient, host, user, *repo.Key(), encrypted)
-	if err != nil {
-		return restic.ID{}, "", err
-	}
-
-	if _, err := savePreparedAgeKey(ctx, repo, be, key, false, dryRun); err != nil {
-		return restic.ID{}, "", err
-	}
-
-	if !dryRun {
-		if err := verifyNewAgeKey(ctx, repo, be, key.id, key.password, *repo.Key()); err != nil {
-			return restic.ID{}, "", err
-		}
-	}
-
-	return key.id, key.password, nil
 }
 
 func runKeyAdd(ctx context.Context, opts addOptions) error {
@@ -757,71 +551,24 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 		return err
 	}
 
-	repo, be, currentPassword, err := openRepositoryWithPassword(ctx, opts.commonOptions)
+	r, err := openRepositoryWithPassword(ctx, opts.commonOptions)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = be.Close()
+		_ = r.Close()
 	}()
 
 	if opts.recipient == "" {
 		return errors.Fatal("Please specify recipient (--recipient)")
 	}
-	if repo.Key() == nil {
-		return errors.New("repo master key not loaded")
-	}
 
-	if opts.host == "" {
-		return errors.New("hostname is empty")
-	}
-	if opts.user == "" {
-		return errors.New("username is empty")
-	}
-
-	expectedMaster := *repo.Key()
-	originalKeyID := repo.KeyID()
-	password, ageData, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, opts.recipient)
-	if err != nil {
-		return err
-	}
-	key, err := prepareAgeKey(opts.recipient, opts.host, opts.user, expectedMaster, encryptedAgePassword{password: password, data: ageData})
+	id, err := r.AddKey(ctx, ageProgram{path: opts.ageProgram}, Recipient{Pubkey: opts.recipient, Host: opts.host, User: opts.user}, opts.dryRun)
 	if err != nil {
 		return err
 	}
 
-	if !opts.dryRun {
-		unlock, lockedCtx, err := repository.LockRepo(ctx, repo, false, opts.RetryLock, lockRetryLog, backendErrorLog)
-		if err != nil {
-			return fmt.Errorf("failed to lock repository: %w", err)
-		}
-		defer unlock()
-		ctx = lockedCtx
-
-		if _, err := verifyKeyAccess(ctx, be, originalKeyID, currentPassword, expectedMaster); err != nil {
-			return fmt.Errorf("failed to verify repository key after acquiring lock: %w", err)
-		}
-	}
-
-	if _, err := savePreparedAgeKey(ctx, repo, be, key, false, opts.dryRun); err != nil {
-		return err
-	}
-	id := key.id
-
-	if !opts.dryRun {
-		if err := verifyNewAgeKey(ctx, repo, be, id, key.password, expectedMaster); err != nil {
-			return err
-		}
-	}
-
-	if opts.dryRun {
-		verbosef(opts.globalOptions, "[DRY RUN] Add key %s for %s@%s\n", displayPubkey(opts.recipient), opts.user, opts.host)
-		return nil
-	}
-
-	verbosef(opts.globalOptions, "Add key %s for %s@%s\n", displayPubkey(opts.recipient), opts.user, opts.host)
-
-	if opts.output != "" {
+	if opts.output != "" && !opts.dryRun {
 		if err := writeOutputFile(opts.output, id.Str()+"\n", "key id"); err != nil {
 			return fmt.Errorf("failed to write key id to file: %w", err)
 		}
@@ -879,7 +626,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		return err
 	}
 
-	pol, err := parseChunkerPolynomial(opts.chunkerPolynomial)
+	pol, err := ParsePolynomial(opts.chunkerPolynomial)
 	if err != nil {
 		return fmt.Errorf("failed to get chunker polynomial: %w", err)
 	}
@@ -895,7 +642,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 			return errors.Fatal("Recipients file contains no recipients")
 		}
 
-		recipients, _, err = prepareSetRecipients(recipients)
+		recipients, _, err = PrepareRecipients(recipients)
 		if err != nil {
 			return errors.Fatalf("Invalid recipients file: %v", err)
 		}
@@ -903,7 +650,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 
 	var inspectErr error
 	if opts.ifNotExists {
-		state, err := inspectRepository(ctx, opts, opts.recipientsFile == "")
+		state, err := Inspect(ctx, opts.engineOptions(), opts.recipientsFile == "")
 		if err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -911,7 +658,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 			inspectErr = err
 		}
 
-		if err == nil && state.exists {
+		if err == nil && state.Exists {
 			var existingKeyIDs []restic.ID
 			if opts.recipientsFile != "" {
 				if err := runKeySet(ctx, setOptions{
@@ -924,7 +671,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					return err
 				}
 			} else {
-				if len(state.ageKeys) == 0 {
+				if len(state.AgeKeys) == 0 {
 					return errors.New("repository is incompletely initialized: no age-encrypted keys found")
 				}
 
@@ -932,9 +679,9 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					// Both ways of reporting key IDs describe the requested
 					// recipient, so a repository without it is an error either
 					// way rather than a listing of unrelated keys.
-					ids, missing := matchingAgeKeyIDs(state.ageKeys, []Recipient{{Pubkey: opts.recipient}})
+					ids, missing := matchingAgeKeyIDs(state.AgeKeys, []Recipient{{Pubkey: opts.recipient}})
 					if len(missing) > 0 {
-						return fmt.Errorf("recipient %s is not present in the existing repository", displayPubkey(opts.recipient))
+						return fmt.Errorf("recipient %s is not present in the existing repository", DisplayPubkey(opts.recipient))
 					}
 					existingKeyIDs = ids
 
@@ -952,11 +699,11 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 					// The initial inspection skipped the keys because set was
 					// about to rewrite them; read the reconciled set instead of
 					// reporting a shape without ageKeyIds.
-					reconciled, err := inspectRepository(ctx, opts, true)
+					reconciled, err := Inspect(ctx, opts.engineOptions(), true)
 					if err != nil {
 						return err
 					}
-					for _, ageKey := range reconciled.ageKeys {
+					for _, ageKey := range reconciled.AgeKeys {
 						keyIDs = append(keyIDs, ageKey.ID)
 					}
 				}
@@ -985,7 +732,7 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 	if opts.recipientsFile == "" {
 		preflight = []Recipient{{Pubkey: opts.recipient}}
 	}
-	encryptedPasswords := make(map[string]encryptedAgePassword, len(preflight))
+	encryptedPasswords := make(map[string]EncryptedPassword, len(preflight))
 	for i, recipient := range preflight {
 		host := recipient.Host
 		if host == "" {
@@ -1005,11 +752,11 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		preflight[i].Host = host
 		preflight[i].User = user
 
-		password, data, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
+		encrypted, err := EncryptPassword(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
 		if err != nil {
-			return fmt.Errorf("invalid age recipient %s: %w", displayPubkey(recipient.Pubkey), err)
+			return fmt.Errorf("invalid age recipient %s: %w", DisplayPubkey(recipient.Pubkey), err)
 		}
-		encryptedPasswords[recipient.Pubkey] = encryptedAgePassword{password: password, data: data}
+		encryptedPasswords[recipient.Pubkey] = encrypted
 	}
 
 	if inspectErr != nil {
@@ -1017,75 +764,20 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 	}
 
 	if pol == nil {
-		pol, err = getChunkerPolynomial(opts)
+		pol, err = RandomPolynomial()
 		if err != nil {
 			return fmt.Errorf("failed to get chunker polynomial: %w", err)
 		}
 	}
 
-	keyError := func(pubkey string, err error) error {
-		if opts.recipientsFile != "" {
-			return fmt.Errorf("failed to create age key for %s: %w", displayPubkey(pubkey), err)
-		}
-		return fmt.Errorf("failed to create age key: %w", err)
-	}
-
-	first := preflight[0]
-	firstEncrypted, ok := encryptedPasswords[first.Pubkey]
-	if !ok {
-		return fmt.Errorf("no validated age encryption for recipient %s", displayPubkey(first.Pubkey))
-	}
-
-	repo, be, repoID, err := initializeRepository(ctx, opts, firstEncrypted.password, pol)
+	repoID, keys, err := CreateRepository(ctx, opts.engineOptions(), preflight, encryptedPasswords, pol, opts.recipientsFile != "")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = be.Close()
-	}()
 
-	if err := repo.SearchKey(ctx, firstEncrypted.password, 1, ""); err != nil {
-		return fmt.Errorf("failed to load master key: %w", err)
-	}
-
-	initialKeyID := repo.KeyID()
-	initialData, err := repo.LoadRaw(ctx, restic.KeyFile, initialKeyID)
-	if err != nil {
-		return keyError(first.Pubkey, err)
-	}
-	firstData, err := rewriteAgeKeyFields(initialData, map[string]any{
-		"hostname":   first.Host,
-		"username":   first.User,
-		"age-pubkey": first.Pubkey,
-		"age-data":   firstEncrypted.data,
-	})
-	if err != nil {
-		return keyError(first.Pubkey, err)
-	}
-	firstKey := preparedAgeKey{id: restic.Hash(firstData), raw: firstData, password: firstEncrypted.password}
-	if _, err := savePreparedAgeKey(ctx, repo, be, firstKey, false, false); err != nil {
-		return keyError(first.Pubkey, err)
-	}
-	if err := verifyNewAgeKey(ctx, repo, be, firstKey.id, firstKey.password, *repo.Key()); err != nil {
-		return keyError(first.Pubkey, err)
-	}
-
-	ageKeyIDs := []restic.ID{firstKey.id}
-
-	for _, recipient := range preflight[1:] {
-		encrypted, ok := encryptedPasswords[recipient.Pubkey]
-		if !ok {
-			return fmt.Errorf("no validated age encryption for recipient %s", displayPubkey(recipient.Pubkey))
-		}
-		ageKeyID, _, err := buildAndSaveAgeKey(ctx, recipient.Pubkey, recipient.Host, recipient.User, encrypted, repo, be, false)
-		if err != nil {
-			return keyError(recipient.Pubkey, err)
-		}
-		ageKeyIDs = append(ageKeyIDs, ageKeyID)
-	}
-
-	if err := be.Remove(ctx, backend.Handle{Type: backend.KeyFile, Name: initialKeyID.String()}); err != nil {
-		return fmt.Errorf("failed to remove temporary password key: %w", err)
+	ageKeyIDs := make([]restic.ID, 0, len(keys))
+	for _, key := range keys {
+		ageKeyIDs = append(ageKeyIDs, key.ID)
 	}
 
 	// Write the requested file before reporting success, so a failure here
@@ -1118,20 +810,53 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintln(os.Stderr, "repository version: 2")
 
-		if opts.recipientsFile != "" {
-			for i, ageKeyID := range ageKeyIDs {
-				host := recipients[i].Host
-				if host == "" {
-					host = opts.host
-				}
-				user := recipients[i].User
-				if user == "" {
-					user = opts.user
-				}
-				fmt.Fprintf(os.Stderr, "  age key %s for %s@%s\n", ageKeyID.Str(), user, host)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "  age key %s for %s@%s\n", ageKeyIDs[0].Str(), opts.user, opts.host)
+		for _, key := range keys {
+			fmt.Fprintf(os.Stderr, "  age key %s for %s@%s\n", key.ID.Str(), key.User, key.Host)
+		}
+	}
+
+	return nil
+}
+
+func runKeySet(ctx context.Context, opts setOptions) error {
+	if err := resolveRepo(&opts.globalOptions, &opts.repoOptions); err != nil {
+		return err
+	}
+
+	if opts.recipientsFile == "" {
+		return errors.Fatal("Please specify recipients file (--recipients-file)")
+	}
+
+	setRecipients, err := readRecipientsFile(opts.recipientsFile)
+	if err != nil {
+		return errors.Fatalf("Unable to read recipients file: %v", err)
+	}
+
+	setRecipients, desiredByPubkey, err := PrepareRecipients(setRecipients)
+	if err != nil {
+		return errors.Fatalf("Invalid recipients file: %v", err)
+	}
+
+	r, err := openRepositoryWithPasswordPreferring(ctx, opts.commonOptions, desiredByPubkey)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = r.Close()
+	}()
+
+	result, err := r.SetRecipients(ctx, ageProgram{path: opts.ageProgram}, setRecipients, Recipient{Host: opts.host, User: opts.user}, opts.dryRun, opts.output != "")
+	if err != nil {
+		return err
+	}
+
+	if opts.output != "" && !opts.dryRun {
+		ids, missing := matchingAgeKeyIDs(result.Final, setRecipients)
+		if len(missing) > 0 {
+			return fmt.Errorf("repository is missing age keys for recipients: %s", strings.Join(missing, ", "))
+		}
+		if err := writeRepoInitKeyIDs(opts.output, ids); err != nil {
+			return err
 		}
 	}
 
@@ -1157,7 +882,7 @@ func matchingAgeKeyIDs(ageKeys []Recipient, desired []Recipient) ([]restic.ID, [
 	missing := make([]string, 0)
 	for pubkey := range desiredPubkeys {
 		if _, ok := found[pubkey]; !ok {
-			missing = append(missing, displayPubkey(pubkey))
+			missing = append(missing, DisplayPubkey(pubkey))
 		}
 	}
 
@@ -1269,657 +994,6 @@ func sameFilePath(pathA, pathB string) (bool, error) {
 	return false, nil
 }
 
-func parseChunkerPolynomial(hexStr string) (*chunker.Pol, error) {
-	if hexStr == "" {
-		return nil, nil
-	}
-
-	digits := strings.TrimPrefix(strings.TrimPrefix(hexStr, "0x"), "0X")
-	val, err := strconv.ParseUint(digits, 16, 64)
-	if err != nil {
-		return nil, fmt.Errorf("invalid chunker polynomial: %w", err)
-	}
-
-	pol := chunker.Pol(val)
-	if pol.Deg() != 53 || !pol.Irreducible() {
-		return nil, fmt.Errorf("invalid chunker polynomial: %s is not an irreducible polynomial of degree 53", hexStr)
-	}
-	return &pol, nil
-}
-
-func getChunkerPolynomial(opts repoInitOptions) (*chunker.Pol, error) {
-	pol, err := parseChunkerPolynomial(opts.chunkerPolynomial)
-	if err != nil {
-		return nil, err
-	}
-
-	if pol != nil {
-		return pol, nil
-	}
-
-	randomPol, err := chunker.RandomPolynomial()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate random polynomial: %w", err)
-	}
-	return &randomPol, nil
-}
-
-func initializeRepository(ctx context.Context, opts repoInitOptions, password string, pol *chunker.Pol) (*repository.Repository, backend.Backend, restic.ID, error) {
-	be, err := createOrOpenBackend(ctx, opts.globalOptions, true)
-	if err != nil {
-		return nil, nil, restic.ID{}, err
-	}
-
-	repo, err := repository.New(be, repository.Options{})
-	if err != nil {
-		return nil, nil, restic.ID{}, fmt.Errorf("failed to initialize repository: %w", err)
-	}
-
-	err = repo.Init(ctx, 2, password, pol)
-	if err != nil {
-		return nil, nil, restic.ID{}, fmt.Errorf("failed to initialize repository: %w", err)
-	}
-
-	repoCfg := repo.Config()
-
-	id, err2 := restic.ParseID(repoCfg.ID)
-	if err2 != nil {
-		return nil, nil, restic.ID{}, fmt.Errorf("failed to parse repository ID: %w", err2)
-	}
-
-	return repo, be, id, nil
-}
-
-type storedRecipient struct {
-	Recipient
-	raw []byte
-}
-
-type setKeySpec struct {
-	pubkey string
-	host   string
-	user   string
-}
-
-type setKeyCreation struct {
-	recipient       Recipient
-	existing        storedRecipient
-	prepared        preparedAgeKey
-	updatesExisting bool
-}
-
-type setKeyInventory struct {
-	recipients map[string][]storedRecipient
-	invalid    map[restic.ID]error
-}
-
-func prepareSetRecipients(recipients []Recipient) ([]Recipient, map[string]Recipient, error) {
-	unique := make([]Recipient, 0, len(recipients))
-	byPubkey := make(map[string]Recipient, len(recipients))
-
-	for _, recipient := range recipients {
-		if recipient.Pubkey == "" {
-			return nil, nil, errors.New("recipient pubkey is empty")
-		}
-
-		existing, ok := byPubkey[recipient.Pubkey]
-		if !ok {
-			byPubkey[recipient.Pubkey] = recipient
-			unique = append(unique, recipient)
-			continue
-		}
-
-		if existing.Host != recipient.Host || existing.User != recipient.User {
-			return nil, nil, fmt.Errorf("conflicting entries for pubkey %s", displayPubkey(recipient.Pubkey))
-		}
-	}
-
-	return unique, byPubkey, nil
-}
-
-func rewriteAgeKeyFields(data []byte, updates map[string]any) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return nil, fmt.Errorf("failed to parse age key: %w", err)
-	}
-	if fields == nil {
-		return nil, errors.New("failed to parse age key: expected JSON object")
-	}
-
-	for name, value := range updates {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal %s: %w", name, err)
-		}
-		fields[name] = raw
-	}
-
-	updated, err := json.Marshal(fields)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal updated age key: %w", err)
-	}
-
-	return updated, nil
-}
-
-func rewriteAgeKeyMetadata(data []byte, host, user string) ([]byte, error) {
-	return rewriteAgeKeyFields(data, map[string]any{"hostname": host, "username": user})
-}
-
-func saveUpdatedAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, existing storedRecipient, recipient Recipient, dryRun bool) (restic.ID, bool, error) {
-	data, err := rewriteAgeKeyMetadata(existing.raw, recipient.Host, recipient.User)
-	if err != nil {
-		return restic.ID{}, false, err
-	}
-
-	key := preparedAgeKey{id: restic.Hash(data), raw: data}
-	saved, err := savePreparedAgeKey(ctx, repo, be, key, true, dryRun)
-	return key.id, saved, err
-}
-
-func verifyKeyAccess(ctx context.Context, be backend.Backend, id restic.ID, password string, expectedMaster crypto.Key) (*repository.Repository, error) {
-	probe, err := repository.New(be, repository.Options{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize verification repository: %w", err)
-	}
-
-	if err := probe.SearchKey(ctx, password, 1, id.String()); err != nil {
-		return nil, fmt.Errorf("failed to open key: %w", err)
-	}
-	if probe.KeyID() != id {
-		return nil, fmt.Errorf("opened key %s instead of expected key %s", probe.KeyID().String(), id.String())
-	}
-	if probe.Key() == nil || *probe.Key() != expectedMaster {
-		return nil, errors.New("key decrypts to a different repository master key")
-	}
-
-	return probe, nil
-}
-
-// verifyNewAgeKey proves a freshly written key really opens the repository and
-// removes it if it does not, mirroring restic's switchToNewKeyAndRemoveIfBroken.
-// Only the scrypt half is checkable here: whether the recipient can decrypt the
-// age payload cannot be known without their identity.
-func verifyNewAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, id restic.ID, password string, expectedMaster crypto.Key) error {
-	if _, err := verifyKeyAccess(ctx, be, id, password, expectedMaster); err != nil {
-		if cleanupErr := cleanupUnverifiedKey(ctx, repo, be, id); cleanupErr != nil {
-			return fmt.Errorf("failed to verify new key %s: %v; failed to remove it: %w", id.Str(), err, cleanupErr)
-		}
-		return fmt.Errorf("failed to verify new key %s: %w", id.Str(), err)
-	}
-	return nil
-}
-
-func cleanupUnverifiedKey(ctx context.Context, repo *repository.Repository, be backend.Backend, id restic.ID) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-
-	if err := repository.RemoveKey(cleanupCtx, repo, id); err != nil && !be.IsNotExist(err) {
-		return err
-	}
-	return nil
-}
-
-func recipientKeySpec(recipient Recipient) setKeySpec {
-	return setKeySpec{
-		pubkey: recipient.Pubkey,
-		host:   recipient.Host,
-		user:   recipient.User,
-	}
-}
-
-func resolveNewSetRecipient(recipient Recipient, opts setOptions) (Recipient, error) {
-	if recipient.Host == "" {
-		recipient.Host = opts.host
-	}
-	if recipient.User == "" {
-		recipient.User = opts.user
-	}
-	if recipient.Host == "" {
-		return Recipient{}, errors.New("hostname is empty")
-	}
-	if recipient.User == "" {
-		return Recipient{}, errors.New("username is empty")
-	}
-	return recipient, nil
-}
-
-func resolveUpdatedSetRecipient(desired Recipient, existing storedRecipient) (Recipient, bool, error) {
-	if desired.Host == "" {
-		desired.Host = existing.Host
-	}
-	if desired.User == "" {
-		desired.User = existing.User
-	}
-	if desired.Host == existing.Host && desired.User == existing.User {
-		return desired, false, nil
-	}
-	if desired.Host == "" {
-		return Recipient{}, false, errors.New("hostname is empty")
-	}
-	if desired.User == "" {
-		return Recipient{}, false, errors.New("username is empty")
-	}
-	return desired, true, nil
-}
-
-func inspectSetKeys(ctx context.Context, repo *repository.Repository) (setKeyInventory, error) {
-	inventory := setKeyInventory{
-		recipients: make(map[string][]storedRecipient),
-		invalid:    make(map[restic.ID]error),
-	}
-
-	err := repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
-		data, err := repo.LoadRaw(ctx, restic.KeyFile, id)
-		if err != nil {
-			if errors.Is(err, restic.ErrInvalidData) {
-				inventory.invalid[id] = err
-				return nil
-			}
-			return fmt.Errorf("failed to load key %s: %w", id.Str(), err)
-		}
-
-		var key AgeKey
-		if err := json.Unmarshal(data, &key); err != nil {
-			return fmt.Errorf("failed to parse key %s: %w", id.Str(), err)
-		}
-		if key.AgePubkey != "" {
-			if len(key.AgeData) == 0 || len(key.Data) == 0 {
-				return fmt.Errorf("age key %s is incomplete", id.Str())
-			}
-			inventory.recipients[key.AgePubkey] = append(inventory.recipients[key.AgePubkey], storedRecipient{
-				Recipient: Recipient{
-					ID:     id,
-					Pubkey: key.AgePubkey,
-					Host:   key.Hostname,
-					User:   key.Username,
-				},
-				raw: data,
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		return setKeyInventory{}, err
-	}
-
-	for pubkey := range inventory.recipients {
-		sort.Slice(inventory.recipients[pubkey], func(i, j int) bool {
-			return inventory.recipients[pubkey][i].ID.String() < inventory.recipients[pubkey][j].ID.String()
-		})
-	}
-	return inventory, nil
-}
-
-func validateSetInventory(inventory setKeyInventory, recipients []Recipient, opts setOptions, prepared map[setKeySpec]preparedAgeKey) error {
-	repairIDs := make(map[restic.ID]struct{})
-
-	for _, desired := range recipients {
-		existingRecipients := inventory.recipients[desired.Pubkey]
-		if len(existingRecipients) == 0 {
-			recipient, err := resolveNewSetRecipient(desired, opts)
-			if err != nil {
-				return err
-			}
-			if key, ok := prepared[recipientKeySpec(recipient)]; ok {
-				repairIDs[key.id] = struct{}{}
-			}
-			continue
-		}
-
-		for _, existing := range existingRecipients {
-			recipient, changed, err := resolveUpdatedSetRecipient(desired, existing)
-			if err != nil {
-				return err
-			}
-			if !changed {
-				continue
-			}
-			data, err := rewriteAgeKeyMetadata(existing.raw, recipient.Host, recipient.User)
-			if err != nil {
-				return err
-			}
-			repairIDs[restic.Hash(data)] = struct{}{}
-		}
-	}
-
-	invalidIDs := make([]restic.ID, 0, len(inventory.invalid))
-	for id := range inventory.invalid {
-		invalidIDs = append(invalidIDs, id)
-	}
-	sort.Slice(invalidIDs, func(i, j int) bool {
-		return invalidIDs[i].String() < invalidIDs[j].String()
-	})
-	for _, id := range invalidIDs {
-		if _, repairable := repairIDs[id]; !repairable {
-			return fmt.Errorf("failed to inspect key %s: %w", id.Str(), inventory.invalid[id])
-		}
-	}
-	return nil
-}
-
-func runKeySet(ctx context.Context, opts setOptions) error {
-	if err := resolveRepo(&opts.globalOptions, &opts.repoOptions); err != nil {
-		return err
-	}
-
-	if opts.recipientsFile == "" {
-		return errors.Fatal("Please specify recipients file (--recipients-file)")
-	}
-
-	setRecipients, err := readRecipientsFile(opts.recipientsFile)
-	if err != nil {
-		return errors.Fatalf("Unable to read recipients file: %v", err)
-	}
-
-	setRecipients, desiredByPubkey, err := prepareSetRecipients(setRecipients)
-	if err != nil {
-		return errors.Fatalf("Invalid recipients file: %v", err)
-	}
-
-	repo, be, currentPassword, err := openRepositoryWithPasswordPreferring(ctx, opts.commonOptions, desiredByPubkey)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = be.Close()
-	}()
-	if repo.Key() == nil {
-		return errors.New("repo master key not loaded")
-	}
-
-	expectedMaster := *repo.Key()
-	originalKeyID := repo.KeyID()
-	prepared := make(map[setKeySpec]preparedAgeKey)
-	var inventory setKeyInventory
-	var operationCtx = ctx
-	var unlock func()
-
-	const maxPlanAttempts = 3
-	for attempt := 0; ; attempt++ {
-		snapshot, err := inspectSetKeys(ctx, repo)
-		if err != nil {
-			return fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		for _, desired := range setRecipients {
-			if len(snapshot.recipients[desired.Pubkey]) != 0 {
-				continue
-			}
-
-			recipient, err := resolveNewSetRecipient(desired, opts)
-			if err != nil {
-				return err
-			}
-			spec := recipientKeySpec(recipient)
-			if _, ok := prepared[spec]; ok {
-				continue
-			}
-
-			password, ageData, err := ageEncryptRandomKey(ctx, ageProgram{path: opts.ageProgram}, recipient.Pubkey)
-			if err != nil {
-				return fmt.Errorf("failed to add key %s: %w", displayPubkey(recipient.Pubkey), err)
-			}
-			key, err := prepareAgeKey(recipient.Pubkey, recipient.Host, recipient.User, expectedMaster, encryptedAgePassword{password: password, data: ageData})
-			if err != nil {
-				return fmt.Errorf("failed to add key %s: %w", displayPubkey(recipient.Pubkey), err)
-			}
-			prepared[spec] = key
-		}
-
-		if err := validateSetInventory(snapshot, setRecipients, opts, prepared); err != nil {
-			return fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		if opts.dryRun {
-			inventory = snapshot
-			break
-		}
-
-		unlockLocked, lockedCtx, err := repository.LockRepo(ctx, repo, true, opts.RetryLock, lockRetryLog, backendErrorLog)
-		if err != nil {
-			return fmt.Errorf("failed to lock repository: %w", err)
-		}
-
-		if _, err := verifyKeyAccess(lockedCtx, be, originalKeyID, currentPassword, expectedMaster); err != nil {
-			unlockLocked()
-			return fmt.Errorf("failed to verify repository key after acquiring lock: %w", err)
-		}
-
-		lockedInventory, err := inspectSetKeys(lockedCtx, repo)
-		if err != nil {
-			unlockLocked()
-			return fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		needsPreparation := false
-		for _, desired := range setRecipients {
-			if len(lockedInventory.recipients[desired.Pubkey]) != 0 {
-				continue
-			}
-			recipient, err := resolveNewSetRecipient(desired, opts)
-			if err != nil {
-				unlockLocked()
-				return err
-			}
-			if _, ok := prepared[recipientKeySpec(recipient)]; !ok {
-				needsPreparation = true
-				break
-			}
-		}
-
-		if needsPreparation {
-			unlockLocked()
-			if attempt+1 >= maxPlanAttempts {
-				return errors.New("repository keys changed while preparing set; retry command")
-			}
-			continue
-		}
-		if err := validateSetInventory(lockedInventory, setRecipients, opts, prepared); err != nil {
-			unlockLocked()
-			return fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		inventory = lockedInventory
-		operationCtx = lockedCtx
-		unlock = unlockLocked
-		break
-	}
-
-	if unlock != nil {
-		defer unlock()
-	}
-	ctx = operationCtx
-	repoKeys := inventory.recipients
-
-	var keysToCreate []setKeyCreation
-	var keysToRemove []Recipient
-
-	for _, desired := range setRecipients {
-		existingRecipients := repoKeys[desired.Pubkey]
-		if len(existingRecipients) == 0 {
-			recipient, err := resolveNewSetRecipient(desired, opts)
-			if err != nil {
-				return err
-			}
-			key, ok := prepared[recipientKeySpec(recipient)]
-			if !ok {
-				return errors.New("repository keys changed while preparing set; retry command")
-			}
-			keysToCreate = append(keysToCreate, setKeyCreation{
-				recipient: recipient,
-				prepared:  key,
-			})
-			continue
-		}
-
-		for _, existing := range existingRecipients {
-			recipient, changed, err := resolveUpdatedSetRecipient(desired, existing)
-			if err != nil {
-				return err
-			}
-			if !changed {
-				continue
-			}
-
-			keysToCreate = append(keysToCreate, setKeyCreation{
-				recipient:       recipient,
-				existing:        existing,
-				updatesExisting: true,
-			})
-			keysToRemove = append(keysToRemove, existing.Recipient)
-		}
-	}
-
-	var stalePubkeys []string
-	for pubkey := range repoKeys {
-		if _, desired := desiredByPubkey[pubkey]; !desired {
-			stalePubkeys = append(stalePubkeys, pubkey)
-		}
-	}
-	sort.Strings(stalePubkeys)
-	for _, pubkey := range stalePubkeys {
-		for _, existing := range repoKeys[pubkey] {
-			keysToRemove = append(keysToRemove, existing.Recipient)
-		}
-	}
-
-	removesCurrentKey := false
-	hasPlannedReplacement := false
-	for _, recipient := range keysToRemove {
-		if recipient.ID == originalKeyID {
-			removesCurrentKey = true
-			break
-		}
-	}
-	for _, creation := range keysToCreate {
-		if creation.updatesExisting && creation.existing.ID == originalKeyID {
-			hasPlannedReplacement = true
-			break
-		}
-	}
-	cannotRemoveCurrent := removesCurrentKey && !hasPlannedReplacement
-
-	logPrefix := ""
-	if opts.dryRun {
-		logPrefix = "[DRY RUN] "
-	}
-
-	var replacementRepo *repository.Repository
-
-	for _, creation := range keysToCreate {
-		var id restic.ID
-		var password string
-		var created bool
-
-		if creation.updatesExisting {
-			id, created, err = saveUpdatedAgeKey(ctx, repo, be, creation.existing, creation.recipient, opts.dryRun)
-			if err == nil && creation.existing.ID == originalKeyID {
-				password = currentPassword
-			}
-		} else {
-			id = creation.prepared.id
-			password = creation.prepared.password
-			created, err = savePreparedAgeKey(ctx, repo, be, creation.prepared, true, opts.dryRun)
-		}
-		if err != nil {
-			return fmt.Errorf("failed to add key %s: %w", displayPubkey(creation.recipient.Pubkey), err)
-		}
-
-		var verifiedRepo *repository.Repository
-		if !opts.dryRun && password != "" {
-			verifiedRepo, err = verifyKeyAccess(ctx, be, id, password, expectedMaster)
-			if err != nil {
-				if created {
-					if cleanupErr := cleanupUnverifiedKey(ctx, repo, be, id); cleanupErr != nil {
-						fmt.Fprintf(os.Stderr, "failed to remove unverified key %s: %v\n", id.Str(), cleanupErr)
-					}
-				}
-				return fmt.Errorf("failed to verify key %s: %w", displayPubkey(creation.recipient.Pubkey), err)
-			}
-		}
-
-		verbosef(opts.globalOptions, "%sAdd key %s for %s@%s\n", logPrefix, displayPubkey(creation.recipient.Pubkey), creation.recipient.User, creation.recipient.Host)
-
-		if verifiedRepo != nil && creation.updatesExisting && creation.existing.ID == originalKeyID {
-			replacementRepo = verifiedRepo
-		}
-	}
-
-	hasError := false
-	repoForRemoval := repo
-	blockedKeyID := restic.ID{}
-
-	if cannotRemoveCurrent {
-		fmt.Fprintln(os.Stderr, "Error: refusing to remove key currently used to access repository")
-		if !opts.dryRun && len(keysToCreate) > 0 {
-			fmt.Fprintln(os.Stderr, "Additions were staged. The current key was retained.")
-		}
-		fmt.Fprintln(os.Stderr, "Re-run set using a retained recipient's identity to verify access before removing it.")
-		hasError = true
-		blockedKeyID = originalKeyID
-	} else if removesCurrentKey && !opts.dryRun {
-		if replacementRepo == nil {
-			return errors.Fatal("refusing to remove key currently used to access repository")
-		}
-		repoForRemoval = replacementRepo
-		blockedKeyID = replacementRepo.KeyID()
-	} else if !opts.dryRun {
-		blockedKeyID = repo.KeyID()
-	}
-
-	for _, recipient := range keysToRemove {
-		if recipient.ID == blockedKeyID {
-			if !cannotRemoveCurrent {
-				fmt.Fprintln(os.Stderr, "Error: refusing to remove key currently used to access repository")
-			}
-			hasError = true
-			continue
-		}
-
-		verbosef(opts.globalOptions, "%sRemove key %s for %s@%s\n", logPrefix, displayPubkey(recipient.Pubkey), recipient.User, recipient.Host)
-
-		if opts.dryRun {
-			continue
-		}
-
-		if err := repository.RemoveKey(ctx, repoForRemoval, recipient.ID); err != nil {
-			// An interrupt should stop the run and surface the cancellation
-			// rather than failing every remaining removal in turn.
-			if ctx.Err() != nil {
-				return fmt.Errorf("failed to remove key %s: %w", displayPubkey(recipient.Pubkey), ctx.Err())
-			}
-			fmt.Fprintf(os.Stderr, "failed to remove key %s: %v\n", displayPubkey(recipient.Pubkey), err)
-			hasError = true
-		}
-	}
-
-	if hasError {
-		return errors.New("failed to set keys")
-	}
-	if opts.output != "" && !opts.dryRun {
-		finalInventory, err := inspectSetKeys(ctx, repo)
-		if err != nil {
-			return fmt.Errorf("failed to inspect reconciled repository keys: %w", err)
-		}
-
-		var finalRecipients []Recipient
-		for _, recipients := range finalInventory.recipients {
-			for _, recipient := range recipients {
-				finalRecipients = append(finalRecipients, recipient.Recipient)
-			}
-		}
-		ids, missing := matchingAgeKeyIDs(finalRecipients, setRecipients)
-		if len(missing) > 0 {
-			return fmt.Errorf("repository is missing age keys for recipients: %s", strings.Join(missing, ", "))
-		}
-		if err := writeRepoInitKeyIDs(opts.output, ids); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
 func readRecipientsFile(path string) ([]Recipient, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1938,99 +1012,10 @@ func readRecipientsFile(path string) ([]Recipient, error) {
 	return recipients, nil
 }
 
-type identityKeyCandidate struct {
-	id      restic.ID
-	pubkey  string
-	ageData []byte
-	data    []byte
-}
-
-func openIdentityKeyError(id restic.ID, err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, crypto.ErrUnauthenticated):
-		return fmt.Errorf("decrypted password does not open key %s: %w", id.Str(), err)
-	default:
-		return fmt.Errorf("failed to verify key %s: %w", id.Str(), err)
-	}
-}
-
-// openKey checks that password decrypts key id to a valid master key. It
-// mirrors restic's unexported repository.openKey.
-func openKey(ctx context.Context, repo *repository.Repository, id restic.ID, password string) error {
-	k, err := repository.LoadKey(ctx, repo, id)
-	if err != nil {
-		return err
-	}
-	if k.KDF != "scrypt" {
-		return errors.New("only supported KDF is scrypt()")
-	}
-
-	userKey, err := crypto.KDF(crypto.Params{N: k.N, R: k.R, P: k.P}, k.Salt, password)
-	if err != nil {
-		return errors.Wrap(err, "crypto.KDF")
-	}
-	if len(k.Data) < crypto.CiphertextLength(0) {
-		return errors.New("invalid key file, data too short")
-	}
-
-	nonce, ciphertext := k.Data[:userKey.NonceSize()], k.Data[userKey.NonceSize():]
-	buf, err := userKey.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return err
-	}
-
-	var master crypto.Key
-	if err := json.Unmarshal(buf, &master); err != nil {
-		return errors.Wrap(err, "Unmarshal")
-	}
-	if !master.Valid() {
-		return errors.New("Invalid key for repository")
-	}
-	return nil
-}
-
-// verifyIdentityKey checks that password opens key id and that the key belongs
-// to this repository. A repository whose config cannot be read is left
-// unverified so that restic reports the damaged config itself instead of this
-// surfacing as a password failure.
-func verifyIdentityKey(ctx context.Context, repo *repository.Repository, id restic.ID, password string, keysComplete bool) error {
-	config, err := repo.LoadRaw(ctx, restic.ConfigFile, restic.ID{})
-	if err != nil || len(config) < crypto.CiphertextLength(0) {
-		openErr := openKey(ctx, repo, id, password)
-		return openIdentityKeyError(id, openErr)
-	}
-
-	// SearchKey scans other key files when the hinted key fails to open.
-	// Opening the hinted key first keeps that scan from running.
-	if !keysComplete {
-		if openErr := openKey(ctx, repo, id, password); openErr != nil {
-			return openIdentityKeyError(id, openErr)
-		}
-	}
-
-	searchErr := repo.SearchKey(ctx, password, 1, id.String())
-	if errors.Is(searchErr, crypto.ErrUnauthenticated) {
-		return fmt.Errorf("key %s does not open this repository: %w", id.Str(), searchErr)
-	}
-	if searchErr != nil {
-		openErr := openKey(ctx, repo, id, password)
-		return openIdentityKeyError(id, openErr)
-	}
-	if openedID := repo.KeyID(); openedID != id {
-		return fmt.Errorf("opened key %s instead of decrypted key %s", openedID.Str(), id.Str())
-	}
-	return nil
-}
-
-// matchesKeyHint reports whether id is the key named by --key-hint, which
-// restic matches as an ID prefix.
-func matchesKeyHint(keyHint string, id restic.ID) bool {
-	return keyHint != "" && strings.HasPrefix(id.String(), keyHint)
-}
-
-func readPasswordViaIdentityPreferring(ctx context.Context, repo *repository.Repository, opts globalOptions, preferredPubkeys map[string]Recipient) (string, restic.ID, error) {
+// readPasswordViaIdentityPreferring runs the identity command if there is one,
+// then decrypts a key's password with the identity file, trying keys for the
+// preferred public keys first.
+func readPasswordViaIdentityPreferring(ctx context.Context, r *Repo, opts globalOptions, preferredPubkeys map[string]Recipient) (string, restic.ID, error) {
 	closeIdentityCommand, err := readIdentityCommand(ctx, &opts)
 	if err != nil {
 		return "", restic.ID{}, fmt.Errorf("Resolving identity failed: %w", err) //nolint:staticcheck // matches restic's capitalized message
@@ -2041,112 +1026,19 @@ func readPasswordViaIdentityPreferring(ctx context.Context, repo *repository.Rep
 		return "", restic.ID{}, errors.New("no identity file specified")
 	}
 
-	var candidates []identityKeyCandidate
-	var keyErr error
-	keysComplete := true
-
-	listErr := repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
-		data, err := repo.LoadRaw(ctx, restic.KeyFile, id)
-		if err != nil {
-			if keyErr == nil {
-				keyErr = err
-			}
-			keysComplete = false
-			return nil
-		}
-
-		var key AgeKey
-		if err := json.Unmarshal(data, &key); err != nil {
-			return nil
-		}
-		if len(key.Data) < crypto.CiphertextLength(0) {
-			keysComplete = false
-		}
-		if key.AgePubkey == "" {
-			return nil
-		}
-
-		candidates = append(candidates, identityKeyCandidate{
-			id:      id,
-			pubkey:  key.AgePubkey,
-			ageData: key.AgeData,
-			data:    key.Data,
-		})
-		return nil
-	})
-	if listErr != nil {
-		return "", restic.ID{}, listErr
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		_, iPreferred := preferredPubkeys[candidates[i].pubkey]
-		_, jPreferred := preferredPubkeys[candidates[j].pubkey]
-		if iPreferred != jPreferred {
-			return iPreferred
-		}
-		iHinted := matchesKeyHint(opts.KeyHint, candidates[i].id)
-		jHinted := matchesKeyHint(opts.KeyHint, candidates[j].id)
-		if iHinted != jHinted {
-			return iHinted
-		}
-		return candidates[i].id.String() < candidates[j].id.String()
-	})
-
-	var verifyErr error
-	for _, candidate := range candidates {
-		password, err := ageDecryptKey(ctx, ageProgram{path: opts.ageProgram, identityFile: opts.identityFile}, candidate.ageData)
-		if err == nil {
-			if len(candidate.data) < crypto.CiphertextLength(0) {
-				if verifyErr == nil {
-					verifyErr = fmt.Errorf("age key %s is incomplete", candidate.id.Str())
-				}
-				continue
-			}
-			openErr := verifyIdentityKey(ctx, repo, candidate.id, password, keysComplete)
-			if openErr == nil {
-				return password, candidate.id, nil
-			}
-			if ctx.Err() != nil {
-				return "", restic.ID{}, fmt.Errorf("failed to verify key %s: %w", candidate.id.Str(), openErr)
-			}
-			if verifyErr == nil {
-				verifyErr = openErr
-			}
-			continue
-		}
-		// A cancelled or expired context will fail every remaining candidate,
-		// so report it instead of aggregating it behind an earlier failure.
-		if ctx.Err() != nil {
-			return "", restic.ID{}, err
-		}
-		if errors.Is(err, ErrNoIdentityMatch) {
-			continue
-		}
-		if keyErr == nil {
-			keyErr = err
-		}
-	}
-
-	if verifyErr != nil {
-		return "", restic.ID{}, verifyErr
-	}
-	if keyErr != nil {
-		return "", restic.ID{}, keyErr
-	}
-
-	return "", restic.ID{}, errors.New("no password found")
+	return r.IdentityPassword(ctx, ageProgram{path: opts.ageProgram, identityFile: opts.identityFile}, preferredPubkeys, opts.KeyHint)
 }
 
 func readPasswordViaIdentity(ctx context.Context, opts passwordOptions) (string, error) {
-	repo, be, err := openRepository(ctx, opts.globalOptions)
+	r, err := Open(ctx, opts.engineOptions())
 	if err != nil {
 		return "", err
 	}
 	defer func() {
-		_ = be.Close()
+		_ = r.Close()
 	}()
 
-	password, _, err := readPasswordViaIdentityPreferring(ctx, repo, opts.globalOptions, nil)
+	password, _, err := readPasswordViaIdentityPreferring(ctx, r, opts.globalOptions, nil)
 	return password, err
 }
 
@@ -2161,57 +1053,6 @@ func helperContextErr(ctx context.Context, timeoutMsg string) error {
 	default:
 		return nil
 	}
-}
-
-// Age encrypts a key's password to one recipient and decrypts it again.
-// Decrypt returns an error matching ErrNoIdentityMatch when none of its
-// identities can open the data.
-type Age interface {
-	Encrypt(ctx context.Context, recipient string, plaintext []byte) ([]byte, error)
-	Decrypt(ctx context.Context, ciphertext []byte) ([]byte, error)
-}
-
-// ErrNoIdentityMatch is what an Age returns from Decrypt when it holds no
-// identity for the data.
-var ErrNoIdentityMatch = errors.New("no identity matched")
-
-// ageEncryptRandomKey makes a new key password and encrypts it to pubkey. The
-// password is the hex form of 32 random bytes, and those bytes are what age
-// encrypts, so a key written here opens with "age --decrypt | xxd -p".
-func ageEncryptRandomKey(ctx context.Context, age Age, pubkey string) (string, []byte, error) {
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return "", nil, fmt.Errorf("failed to generate random key: %w", err)
-	}
-
-	out, err := age.Encrypt(ctx, pubkey, key)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(out) == 0 {
-		return "", nil, errors.New("age returned no encrypted data")
-	}
-
-	return hex.EncodeToString(key), out, nil
-}
-
-func ageDecryptKey(ctx context.Context, age Age, key []byte) (string, error) {
-	out, err := age.Decrypt(ctx, key)
-	if err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(out), nil
-}
-
-// displayPubkey shortens long recipients, such as the roughly 2000 character
-// post-quantum ones, for human-readable output.
-func displayPubkey(pubkey string) string {
-	const head, tail = 40, 10
-	if len(pubkey) <= 100 {
-		return pubkey
-	}
-	return pubkey[:head] + "[...]" + pubkey[len(pubkey)-tail:]
 }
 
 func readIdentityCommand(ctx context.Context, opts *globalOptions) (func(), error) {
@@ -2358,54 +1199,40 @@ func readPasswordFromCommand(ctx context.Context, passwordCommand string) (strin
 	return password, nil
 }
 
-func openRepositoryWithPassword(ctx context.Context, opts commonOptions) (*repository.Repository, backend.Backend, string, error) {
+func openRepositoryWithPassword(ctx context.Context, opts commonOptions) (*Repo, error) {
 	return openRepositoryWithPasswordPreferring(ctx, opts, nil)
 }
 
-func openRepositoryWithPasswordPreferring(ctx context.Context, opts commonOptions, preferredPubkeys map[string]Recipient) (*repository.Repository, backend.Backend, string, error) {
-	repo, be, err := openRepository(ctx, opts.globalOptions)
+func openRepositoryWithPasswordPreferring(ctx context.Context, opts commonOptions, preferredPubkeys map[string]Recipient) (*Repo, error) {
+	r, err := Open(ctx, opts.engineOptions())
 	if err != nil {
-		return nil, nil, "", err
+		return nil, err
 	}
 
 	if opts.InsecureNoPassword && (opts.password != "" || opts.PasswordCommand != "" || opts.PasswordFile != "" || os.Getenv("RESTIC_PASSWORD") != "") {
-		_ = be.Close()
-		return nil, nil, "", errors.Fatal("--insecure-no-password must not be specified together with providing a password via a cli option or environment variable")
+		_ = r.Close()
+		return nil, errors.Fatal("--insecure-no-password must not be specified together with providing a password via a cli option or environment variable")
 	}
 
 	var identityKeyID restic.ID
 	password, err := readPassword(ctx, opts.globalOptions, opts.passwordSourceOptions)
 	if err != nil {
 		if opts.identityFile != "" || opts.identityCommand != "" {
-			password, identityKeyID, err = readPasswordViaIdentityPreferring(ctx, repo, opts.globalOptions, preferredPubkeys)
+			password, identityKeyID, err = readPasswordViaIdentityPreferring(ctx, r, opts.globalOptions, preferredPubkeys)
 		}
 
 		if err != nil {
-			_ = be.Close()
-			return nil, nil, "", errors.Fatalf("Resolving password failed: %v", err)
+			_ = r.Close()
+			return nil, errors.Fatalf("Resolving password failed: %v", err)
 		}
 	}
 
-	maxKeys := 20
-	keyHint := opts.KeyHint
-	if identityKeyID != (restic.ID{}) {
-		if repo.KeyID() == identityKeyID {
-			return repo, be, password, nil
-		}
-		maxKeys = 1
-		keyHint = identityKeyID.String()
+	if err := r.OpenKey(ctx, password, opts.KeyHint, identityKeyID); err != nil {
+		_ = r.Close()
+		return nil, err
 	}
 
-	if err := repo.SearchKey(ctx, password, maxKeys, keyHint); err != nil {
-		_ = be.Close()
-		return nil, nil, "", fmt.Errorf("failed to verify repository key: %w", err)
-	}
-	if identityKeyID != (restic.ID{}) && repo.KeyID() != identityKeyID {
-		_ = be.Close()
-		return nil, nil, "", fmt.Errorf("opened key %s instead of decrypted key %s", repo.KeyID().String(), identityKeyID.String())
-	}
-
-	return repo, be, password, nil
+	return r, nil
 }
 
 // repoInitSuccess mirrors restic's init JSON, extended with the age key IDs
@@ -2415,78 +1242,6 @@ type repoInitSuccess struct {
 	ID          string   `json:"id,omitempty"`
 	Repository  string   `json:"repository"`
 	AgeKeyIDs   []string `json:"ageKeyIds,omitempty"`
-}
-
-type repositoryState struct {
-	exists  bool
-	ageKeys []Recipient
-}
-
-func inspectRepository(ctx context.Context, opts repoInitOptions, loadAgeKeys bool) (repositoryState, error) {
-	be, err := createOrOpenBackend(ctx, opts.globalOptions, false)
-	if err != nil {
-		if errors.Is(err, backend.ErrNoRepository) {
-			return repositoryState{}, nil
-		}
-		return repositoryState{}, err
-	}
-	defer func() {
-		_ = be.Close()
-	}()
-
-	_, err = be.Stat(ctx, backend.Handle{Type: backend.ConfigFile})
-	if err != nil {
-		if be.IsNotExist(err) {
-			return repositoryState{}, nil
-		}
-		return repositoryState{}, fmt.Errorf("unable to open config file: %w", err)
-	}
-	if !loadAgeKeys {
-		return repositoryState{exists: true}, nil
-	}
-
-	repo, err := repository.New(be, repository.Options{})
-	if err != nil {
-		return repositoryState{}, fmt.Errorf("failed to initialize repository: %w", err)
-	}
-
-	var ageKeys []Recipient
-	err = repo.List(ctx, restic.KeyFile, func(id restic.ID, size int64) error {
-		data, err := repo.LoadRaw(ctx, restic.KeyFile, id)
-		if err != nil {
-			if errors.Is(err, restic.ErrInvalidData) {
-				return nil
-			}
-			return fmt.Errorf("failed to load key %s: %w", id.Str(), err)
-		}
-
-		var key AgeKey
-		if err := json.Unmarshal(data, &key); err != nil {
-			return fmt.Errorf("failed to parse key %s: %w", id.Str(), err)
-		}
-		if key.AgePubkey == "" {
-			return nil
-		}
-		if len(key.AgeData) == 0 || len(key.Data) == 0 {
-			return fmt.Errorf("age key %s is incomplete", id.Str())
-		}
-
-		ageKeys = append(ageKeys, Recipient{
-			ID:     id,
-			Pubkey: key.AgePubkey,
-			Host:   key.Hostname,
-			User:   key.Username,
-		})
-		return nil
-	})
-	if err != nil {
-		return repositoryState{}, fmt.Errorf("failed to inspect repository keys: %w", err)
-	}
-
-	sort.Slice(ageKeys, func(i, j int) bool {
-		return ageKeys[i].ID.String() < ageKeys[j].ID.String()
-	})
-	return repositoryState{exists: true, ageKeys: ageKeys}, nil
 }
 
 // resolveRepo mirrors restic's handling of -r and --repository-file, so a
@@ -2537,103 +1292,8 @@ func resolveRepo(gopts *globalOptions, opts *repoOptions) error {
 	return nil
 }
 
-func openRepository(ctx context.Context, opts globalOptions) (*repository.Repository, backend.Backend, error) {
-	be, err := createOrOpenBackend(ctx, opts, false)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	r, err := repository.New(be, repository.Options{})
-	if err != nil {
-		_ = be.Close()
-		return nil, nil, fmt.Errorf("failed to initialize repository: %w", err)
-	}
-
-	_, err = be.Stat(ctx, backend.Handle{Type: backend.ConfigFile})
-	if be.IsNotExist(err) {
-		_ = be.Close()
-		return nil, nil, fmt.Errorf("%w: unable to open config file", global.ErrNoRepository)
-	}
-	if err != nil {
-		_ = be.Close()
-		return nil, nil, fmt.Errorf("unable to open config file: %w", err)
-	}
-
-	return r, be, nil
-}
-
-func createOrOpenBackend(ctx context.Context, opts globalOptions, create bool) (backend.Backend, error) {
-	loc, err := location.Parse(opts.Backends, opts.Repo)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse repository location: %w", err)
-	}
-
-	cfg := loc.Config
-	if envCfg, ok := cfg.(backend.ApplyEnvironmenter); ok {
-		envCfg.ApplyEnvironment("")
-	}
-	if rcloneCfg, ok := cfg.(*rclone.Config); ok {
-		rcloneCfg.Program = opts.rcloneProgram
-	}
-
-	if err := opts.Extended.Extract(loc.Scheme).Apply(loc.Scheme, cfg); err != nil {
-		return nil, fmt.Errorf("failed to apply extended options: %w", err)
-	}
-
-	rt, err := backend.Transport(opts.TransportOptions)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create backend transport: %w", err)
-	}
-	lim := limiter.NewStaticLimiter(opts.Limits)
-	rt = lim.Transport(rt)
-
-	factory := opts.Backends.Lookup(loc.Scheme)
-	if factory == nil {
-		return nil, fmt.Errorf("unknown repository backend: %s", loc.Scheme)
-	}
-
-	if create {
-		be, err := factory.Create(ctx, cfg, rt, lim, backendErrorLog)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create backend: %w", err)
-		}
-		return wrapBackend(be), nil
-	}
-
-	be, err := factory.Open(ctx, cfg, rt, lim, backendErrorLog)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open backend: %w", err)
-	}
-	return wrapBackend(be), nil
-}
-
-// wrapBackend layers the connection limiting and retry behaviour that restic
-// applies to every backend, so transient failures do not abort the command.
-func wrapBackend(be backend.Backend) backend.Backend {
-	be = logger.New(sema.NewBackend(be))
-
-	report := func(msg string, err error, d time.Duration) {
-		if d >= 0 {
-			backendErrorLog("%v returned error, retrying after %v: %v", msg, d, err)
-		} else {
-			backendErrorLog("%v failed: %v", msg, err)
-		}
-	}
-	success := func(msg string, retries int) {
-		backendErrorLog("%v operation successful after %d retries", msg, retries)
-	}
-
-	return retry.New(be, 15*time.Minute, report, success)
-}
-
 func repositoryDisplayLocation(opts globalOptions) string {
 	return location.StripPassword(opts.Backends, opts.Repo)
-}
-
-// lockRetryLog reports why the repository is still locked while --retry-lock
-// waits, instead of leaving the caller staring at a silent command.
-func lockRetryLog(msg string) {
-	fmt.Fprintln(os.Stderr, msg)
 }
 
 func verbosef(gopts globalOptions, format string, args ...interface{}) {
@@ -2641,10 +1301,6 @@ func verbosef(gopts globalOptions, format string, args ...interface{}) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, format, args...)
-}
-
-func backendErrorLog(msg string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, msg+"\n", args...)
 }
 
 func printTable(headers []string, rows [][]string) {
