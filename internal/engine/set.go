@@ -12,6 +12,7 @@ import (
 
 	"github.com/josh/restic-api/api/backend"
 	"github.com/josh/restic-api/api/repository"
+	"github.com/josh/restic-api/api/repository/crypto"
 	"github.com/josh/restic-api/api/restic"
 )
 
@@ -228,6 +229,173 @@ func validateSetInventory(inventory setKeyInventory, recipients []Recipient, def
 	return nil
 }
 
+type setPlan struct {
+	toCreate            []setKeyCreation
+	toRemove            []storedRecipient
+	removesCurrentKey   bool
+	cannotRemoveCurrent bool
+}
+
+// lockAndInspectSet acquires the exclusive lock, verifies the opening key is
+// still valid, and checks whether all missing recipients already have prepared
+// keys. On error or retry, the lock is released automatically.
+func (r *Repo) lockAndInspectSet(ctx context.Context, setRecipients []Recipient, defaults Recipient, expectedMaster crypto.Key, originalKeyID restic.ID, prepared map[setKeySpec]preparedAgeKey) (setKeyInventory, context.Context, func(), bool, error) {
+	unlock, lockedCtx, err := repository.LockRepo(ctx, r.repo, true, r.opts.RetryLock, r.opts.lockRetryLog, r.opts.backendErrorLog)
+	if err != nil {
+		return setKeyInventory{}, nil, nil, false, fmt.Errorf("failed to lock repository: %w", err)
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			unlock()
+		}
+	}()
+
+	if _, err := verifyKeyAccess(lockedCtx, r.be, originalKeyID, r.password, expectedMaster); err != nil {
+		return setKeyInventory{}, nil, nil, false, fmt.Errorf("failed to verify repository key after acquiring lock: %w", err)
+	}
+
+	lockedInventory, err := inspectSetKeys(lockedCtx, r.repo)
+	if err != nil {
+		return setKeyInventory{}, nil, nil, false, fmt.Errorf("failed to inspect repository keys: %w", err)
+	}
+
+	for _, desired := range setRecipients {
+		if len(lockedInventory.recipients[desired.Pubkey]) != 0 {
+			continue
+		}
+		recipient, err := resolveNewSetRecipient(desired, defaults)
+		if err != nil {
+			return setKeyInventory{}, nil, nil, false, err
+		}
+		if _, ok := prepared[recipientKeySpec(recipient)]; !ok {
+			return setKeyInventory{}, nil, nil, true, nil
+		}
+	}
+
+	if err := validateSetInventory(lockedInventory, setRecipients, defaults, prepared); err != nil {
+		return setKeyInventory{}, nil, nil, false, fmt.Errorf("failed to inspect repository keys: %w", err)
+	}
+
+	keepLock = true
+	return lockedInventory, lockedCtx, unlock, false, nil
+}
+
+// prepareAndLockSet encrypts any new keys before taking the exclusive lock so
+// slow age plugins never stall other repository users, retrying if keys change
+// while preparing.
+func (r *Repo) prepareAndLockSet(ctx context.Context, age Age, setRecipients []Recipient, defaults Recipient, expectedMaster crypto.Key, originalKeyID restic.ID, dryRun bool) (setKeyInventory, map[setKeySpec]preparedAgeKey, context.Context, func(), error) {
+	prepared := make(map[setKeySpec]preparedAgeKey)
+	const maxPlanAttempts = 3
+
+	for attempt := 0; ; attempt++ {
+		snapshot, err := inspectSetKeys(ctx, r.repo)
+		if err != nil {
+			return setKeyInventory{}, nil, nil, nil, fmt.Errorf("failed to inspect repository keys: %w", err)
+		}
+
+		for _, desired := range setRecipients {
+			if len(snapshot.recipients[desired.Pubkey]) != 0 {
+				continue
+			}
+
+			recipient, err := resolveNewSetRecipient(desired, defaults)
+			if err != nil {
+				return setKeyInventory{}, nil, nil, nil, err
+			}
+			spec := recipientKeySpec(recipient)
+			if _, ok := prepared[spec]; ok {
+				continue
+			}
+
+			encrypted, err := EncryptPassword(ctx, age, recipient.Pubkey)
+			if err != nil {
+				return setKeyInventory{}, nil, nil, nil, fmt.Errorf("failed to add key %s: %w", DisplayPubkey(recipient.Pubkey), err)
+			}
+			key, err := prepareAgeKey(recipient.Pubkey, recipient.Host, recipient.User, expectedMaster, encrypted)
+			if err != nil {
+				return setKeyInventory{}, nil, nil, nil, fmt.Errorf("failed to add key %s: %w", DisplayPubkey(recipient.Pubkey), err)
+			}
+			prepared[spec] = key
+		}
+
+		if err := validateSetInventory(snapshot, setRecipients, defaults, prepared); err != nil {
+			return setKeyInventory{}, nil, nil, nil, fmt.Errorf("failed to inspect repository keys: %w", err)
+		}
+
+		if dryRun {
+			return snapshot, prepared, ctx, nil, nil
+		}
+
+		inventory, lockedCtx, unlock, needsRetry, err := r.lockAndInspectSet(ctx, setRecipients, defaults, expectedMaster, originalKeyID, prepared)
+		if err != nil {
+			return setKeyInventory{}, nil, nil, nil, err
+		}
+		if needsRetry {
+			if attempt+1 >= maxPlanAttempts {
+				return setKeyInventory{}, nil, nil, nil, errors.New("repository keys changed while preparing set; retry")
+			}
+			continue
+		}
+		return inventory, prepared, lockedCtx, unlock, nil
+	}
+}
+
+func planSetChanges(repoKeys map[string][]storedRecipient, setRecipients []Recipient, desiredByPubkey map[string]Recipient, defaults Recipient, prepared map[setKeySpec]preparedAgeKey, originalKeyID restic.ID) (setPlan, error) {
+	var plan setPlan
+
+	for _, desired := range setRecipients {
+		existingRecipients := repoKeys[desired.Pubkey]
+		if len(existingRecipients) == 0 {
+			recipient, err := resolveNewSetRecipient(desired, defaults)
+			if err != nil {
+				return setPlan{}, err
+			}
+			key, ok := prepared[recipientKeySpec(recipient)]
+			if !ok {
+				return setPlan{}, errors.New("repository keys changed while preparing set; retry")
+			}
+			plan.toCreate = append(plan.toCreate, setKeyCreation{
+				recipient: recipient,
+				prepared:  key,
+			})
+			continue
+		}
+
+		for _, existing := range existingRecipients {
+			recipient, changed, err := resolveUpdatedSetRecipient(desired, existing)
+			if err != nil {
+				return setPlan{}, err
+			}
+			if !changed {
+				continue
+			}
+
+			plan.toCreate = append(plan.toCreate, setKeyCreation{
+				recipient:       recipient,
+				existing:        existing,
+				updatesExisting: true,
+			})
+			plan.toRemove = append(plan.toRemove, existing)
+		}
+	}
+
+	for _, pubkey := range slices.Sorted(maps.Keys(repoKeys)) {
+		if _, desired := desiredByPubkey[pubkey]; !desired {
+			plan.toRemove = append(plan.toRemove, repoKeys[pubkey]...)
+		}
+	}
+
+	plan.removesCurrentKey = slices.ContainsFunc(plan.toRemove, func(existing storedRecipient) bool {
+		return existing.ID == originalKeyID
+	})
+	hasPlannedReplacement := slices.ContainsFunc(plan.toCreate, func(creation setKeyCreation) bool {
+		return creation.updatesExisting && creation.existing.ID == originalKeyID
+	})
+	plan.cannotRemoveCurrent = plan.removesCurrentKey && !hasPlannedReplacement
+	return plan, nil
+}
+
 // SetRecipients makes the repository's age keys match recipients: it adds a
 // key for each missing one, relabels keys whose host or user differ, and
 // removes age keys for public keys not listed. A recipient without a host or
@@ -250,160 +418,20 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 
 	expectedMaster := *repo.Key()
 	originalKeyID := repo.KeyID()
-	prepared := make(map[setKeySpec]preparedAgeKey)
-	var inventory setKeyInventory
-	var operationCtx = ctx
-	var unlock func()
 
-	const maxPlanAttempts = 3
-	for attempt := 0; ; attempt++ {
-		snapshot, err := inspectSetKeys(ctx, repo)
-		if err != nil {
-			return result, fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		for _, desired := range setRecipients {
-			if len(snapshot.recipients[desired.Pubkey]) != 0 {
-				continue
-			}
-
-			recipient, err := resolveNewSetRecipient(desired, defaults)
-			if err != nil {
-				return result, err
-			}
-			spec := recipientKeySpec(recipient)
-			if _, ok := prepared[spec]; ok {
-				continue
-			}
-
-			encrypted, err := EncryptPassword(ctx, age, recipient.Pubkey)
-			if err != nil {
-				return result, fmt.Errorf("failed to add key %s: %w", DisplayPubkey(recipient.Pubkey), err)
-			}
-			key, err := prepareAgeKey(recipient.Pubkey, recipient.Host, recipient.User, expectedMaster, encrypted)
-			if err != nil {
-				return result, fmt.Errorf("failed to add key %s: %w", DisplayPubkey(recipient.Pubkey), err)
-			}
-			prepared[spec] = key
-		}
-
-		if err := validateSetInventory(snapshot, setRecipients, defaults, prepared); err != nil {
-			return result, fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		if dryRun {
-			inventory = snapshot
-			break
-		}
-
-		unlockLocked, lockedCtx, err := repository.LockRepo(ctx, repo, true, r.opts.RetryLock, r.opts.lockRetryLog, r.opts.backendErrorLog)
-		if err != nil {
-			return result, fmt.Errorf("failed to lock repository: %w", err)
-		}
-
-		if _, err := verifyKeyAccess(lockedCtx, be, originalKeyID, r.password, expectedMaster); err != nil {
-			unlockLocked()
-			return result, fmt.Errorf("failed to verify repository key after acquiring lock: %w", err)
-		}
-
-		lockedInventory, err := inspectSetKeys(lockedCtx, repo)
-		if err != nil {
-			unlockLocked()
-			return result, fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		needsPreparation := false
-		for _, desired := range setRecipients {
-			if len(lockedInventory.recipients[desired.Pubkey]) != 0 {
-				continue
-			}
-			recipient, err := resolveNewSetRecipient(desired, defaults)
-			if err != nil {
-				unlockLocked()
-				return result, err
-			}
-			if _, ok := prepared[recipientKeySpec(recipient)]; !ok {
-				needsPreparation = true
-				break
-			}
-		}
-
-		if needsPreparation {
-			unlockLocked()
-			if attempt+1 >= maxPlanAttempts {
-				return result, errors.New("repository keys changed while preparing set; retry")
-			}
-			continue
-		}
-		if err := validateSetInventory(lockedInventory, setRecipients, defaults, prepared); err != nil {
-			unlockLocked()
-			return result, fmt.Errorf("failed to inspect repository keys: %w", err)
-		}
-
-		inventory = lockedInventory
-		operationCtx = lockedCtx
-		unlock = unlockLocked
-		break
+	inventory, prepared, operationCtx, unlock, err := r.prepareAndLockSet(ctx, age, setRecipients, defaults, expectedMaster, originalKeyID, dryRun)
+	if err != nil {
+		return result, err
 	}
-
 	if unlock != nil {
 		defer unlock()
 	}
 	ctx = operationCtx
-	repoKeys := inventory.recipients
 
-	var keysToCreate []setKeyCreation
-	var keysToRemove []storedRecipient
-
-	for _, desired := range setRecipients {
-		existingRecipients := repoKeys[desired.Pubkey]
-		if len(existingRecipients) == 0 {
-			recipient, err := resolveNewSetRecipient(desired, defaults)
-			if err != nil {
-				return result, err
-			}
-			key, ok := prepared[recipientKeySpec(recipient)]
-			if !ok {
-				return result, errors.New("repository keys changed while preparing set; retry")
-			}
-			keysToCreate = append(keysToCreate, setKeyCreation{
-				recipient: recipient,
-				prepared:  key,
-			})
-			continue
-		}
-
-		for _, existing := range existingRecipients {
-			recipient, changed, err := resolveUpdatedSetRecipient(desired, existing)
-			if err != nil {
-				return result, err
-			}
-			if !changed {
-				continue
-			}
-
-			keysToCreate = append(keysToCreate, setKeyCreation{
-				recipient:       recipient,
-				existing:        existing,
-				updatesExisting: true,
-			})
-			keysToRemove = append(keysToRemove, existing)
-		}
+	plan, err := planSetChanges(inventory.recipients, setRecipients, desiredByPubkey, defaults, prepared, originalKeyID)
+	if err != nil {
+		return result, err
 	}
-
-	for _, pubkey := range slices.Sorted(maps.Keys(repoKeys)) {
-		if _, desired := desiredByPubkey[pubkey]; !desired {
-			keysToRemove = append(keysToRemove, repoKeys[pubkey]...)
-		}
-	}
-
-	removesCurrentKey := slices.ContainsFunc(keysToRemove, func(existing storedRecipient) bool {
-		return existing.ID == originalKeyID
-	})
-	hasPlannedReplacement := slices.ContainsFunc(keysToCreate, func(creation setKeyCreation) bool {
-		return creation.updatesExisting && creation.existing.ID == originalKeyID
-	})
-	cannotRemoveCurrent := removesCurrentKey && !hasPlannedReplacement
 
 	logPrefix := ""
 	if dryRun {
@@ -412,7 +440,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 
 	var replacementRepo *repository.Repository
 
-	for _, creation := range keysToCreate {
+	for _, creation := range plan.toCreate {
 		var key preparedAgeKey
 		var password string
 		var created bool
@@ -471,15 +499,15 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 	repoForRemoval := repo
 	blockedKeyID := restic.ID{}
 
-	if cannotRemoveCurrent {
+	if plan.cannotRemoveCurrent {
 		r.opts.logf(LevelWarn, "Error: refusing to remove key currently used to access repository")
-		if !dryRun && len(keysToCreate) > 0 {
+		if !dryRun && len(plan.toCreate) > 0 {
 			r.opts.logf(LevelWarn, "Additions were staged. The current key was retained.")
 		}
 		r.opts.logf(LevelWarn, "Re-run set using a retained recipient's identity to verify access before removing it.")
 		failures = append(failures, errCurrentKey)
 		blockedKeyID = originalKeyID
-	} else if removesCurrentKey && !dryRun {
+	} else if plan.removesCurrentKey && !dryRun {
 		if replacementRepo == nil {
 			return result, errCurrentKey
 		}
@@ -489,9 +517,9 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		blockedKeyID = repo.KeyID()
 	}
 
-	for _, existing := range keysToRemove {
+	for _, existing := range plan.toRemove {
 		if existing.ID == blockedKeyID {
-			if !cannotRemoveCurrent {
+			if !plan.cannotRemoveCurrent {
 				r.opts.logf(LevelWarn, "Error: refusing to remove key currently used to access repository")
 				failures = append(failures, errCurrentKey)
 			}
