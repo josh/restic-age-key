@@ -18,7 +18,7 @@ cmp stderr identity-stderr.txt
 env RESTIC_AGE_IDENTITY_COMMAND=
 
 # A whitespace-only password command passed as a flag returns an error, not a panic.
-! exec restic-age-key add --password-command '   '
+! exec restic-age-key add --password-command '   ' --recipient age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7
 ! stdout .
 ! stderr 'panic:'
 ! stderr '^goroutine [0-9]+'
@@ -26,7 +26,7 @@ cmp stderr password-stderr.txt
 
 # A whitespace-only password command from the environment behaves the same way.
 env RESTIC_PASSWORD_COMMAND='   '
-! exec restic-age-key add
+! exec restic-age-key add --recipient age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7
 ! stdout .
 ! stderr 'panic:'
 ! stderr '^goroutine [0-9]+'

@@ -1,0 +1,21 @@
+! exec restic-age-key list --timeout=-1s --repo $WORK/does-not-exist
+! stdout .
+stderr 'timeout must not be negative'
+
+env RESTIC_AGE_TIMEOUT=-1s
+! exec restic-age-key list --repo $WORK/does-not-exist
+! stdout .
+stderr 'timeout must not be negative'
+env RESTIC_AGE_TIMEOUT=
+
+! exec restic-age-key list --repository-file $WORK/empty-repo.txt
+! stdout .
+stderr 'empty repository file'
+
+! exec restic-age-key add --repo $WORK/does-not-exist
+! stdout .
+stderr 'Please specify recipient'
+! stderr 'repository does not exist'
+
+-- empty-repo.txt --
+   

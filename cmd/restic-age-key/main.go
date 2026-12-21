@@ -406,7 +406,10 @@ func runCommand(cmd *cobra.Command, args []string, gopts *globalOptions, fn func
 		return err
 	}
 
-	if gopts.timeout <= 0 {
+	if gopts.timeout < 0 {
+		return errors.Fatal("timeout must not be negative")
+	}
+	if gopts.timeout == 0 {
 		return fn(cmd.Context())
 	}
 
@@ -552,6 +555,10 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 		return err
 	}
 
+	if opts.recipient == "" {
+		return errors.Fatal("Please specify recipient (--recipient)")
+	}
+
 	r, err := openRepositoryWithPassword(ctx, opts.commonOptions)
 	if err != nil {
 		return err
@@ -559,10 +566,6 @@ func runKeyAdd(ctx context.Context, opts addOptions) error {
 	defer func() {
 		_ = r.Close()
 	}()
-
-	if opts.recipient == "" {
-		return errors.Fatal("Please specify recipient (--recipient)")
-	}
 
 	id, err := r.AddKey(ctx, ageProgram{path: opts.ageProgram}, engine.Recipient{Pubkey: opts.recipient, Host: opts.host, User: opts.user}, opts.dryRun)
 	if err != nil {
@@ -1294,6 +1297,9 @@ func resolveRepo(gopts *globalOptions, opts *repoOptions) error {
 	}
 
 	gopts.Repo = strings.TrimSpace(string(s))
+	if gopts.Repo == "" {
+		return errors.Fatalf("empty repository file %s", gopts.RepositoryFile)
+	}
 	return nil
 }
 

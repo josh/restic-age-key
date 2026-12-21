@@ -63,6 +63,12 @@ func CreateRepository(ctx context.Context, o *Options, recipients []Recipient, e
 		return restic.ID{}, nil, errors.New("no recipients")
 	}
 	first := recipients[0]
+	if first.Host == "" {
+		return restic.ID{}, nil, errors.New("hostname is empty")
+	}
+	if first.User == "" {
+		return restic.ID{}, nil, errors.New("username is empty")
+	}
 	firstEncrypted, ok := encrypted[first.Pubkey]
 	if !ok {
 		return restic.ID{}, nil, fmt.Errorf("no validated age encryption for recipient %s", DisplayPubkey(first.Pubkey))
