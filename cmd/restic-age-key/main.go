@@ -1122,6 +1122,8 @@ func writeTempFile(pattern string, data []byte) (string, func(), error) {
 	return tmpFile.Name(), closeCallback, nil
 }
 
+var errNoPassword = errors.New("no password given")
+
 // readPassword resolves the repository password. An explicit --password wins,
 // then restic's own order applies: the password command beats a password file,
 // which beats RESTIC_PASSWORD.
@@ -1140,7 +1142,7 @@ func readPassword(ctx context.Context, gopts globalOptions, opts passwordSourceO
 	case os.Getenv("RESTIC_PASSWORD") != "":
 		return os.Getenv("RESTIC_PASSWORD"), nil
 	default:
-		return "", errors.New("no password given")
+		return "", errNoPassword
 	}
 }
 
@@ -1218,13 +1220,13 @@ func openRepositoryWithPasswordPreferring(ctx context.Context, opts commonOption
 	var identityKeyID restic.ID
 	password, err := readPassword(ctx, opts.globalOptions, opts.passwordSourceOptions)
 	if err != nil {
-		if opts.identityFile != "" || opts.identityCommand != "" {
+		if errors.Is(err, errNoPassword) && (opts.identityFile != "" || opts.identityCommand != "") {
 			password, identityKeyID, err = readPasswordViaIdentityPreferring(ctx, r, opts.globalOptions, preferredPubkeys)
 		}
 
 		if err != nil {
 			_ = r.Close()
-			return nil, errors.Fatalf("Resolving password failed: %v", err)
+			return nil, fmt.Errorf("Fatal: Resolving password failed: %w", err)
 		}
 	}
 
