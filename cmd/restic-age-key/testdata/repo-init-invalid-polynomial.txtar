@@ -5,5 +5,13 @@ env RESTIC_AGE_HOST=localhost
 ! stdout .
 stderr 'invalid chunker polynomial'
 
+! exec restic-age-key repo-init --repo $WORK/repo --recipient age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7 --chunker-polynomial 0x0X2a0708b1ba242f --identity-file $WORK/key.txt
+! stdout .
+stderr 'invalid chunker polynomial'
+
+! exec restic-age-key repo-init --repo $WORK/repo --recipient age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7 --chunker-polynomial 0X0x2a0708b1ba242f --identity-file $WORK/key.txt
+! stdout .
+stderr 'invalid chunker polynomial'
+
 -- key.txt --
 AGE-SECRET-KEY-1QFNZQKV0TAXNDEXVR3MCZPANFJ0PNYXPEVNSTXSRQ9GM3KTHS5QW3DNKH

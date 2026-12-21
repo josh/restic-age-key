@@ -21,7 +21,10 @@ func ParsePolynomial(hexStr string) (*chunker.Pol, error) {
 		return nil, nil
 	}
 
-	digits := strings.TrimPrefix(strings.TrimPrefix(hexStr, "0x"), "0X")
+	digits, ok := strings.CutPrefix(hexStr, "0x")
+	if !ok {
+		digits, _ = strings.CutPrefix(hexStr, "0X")
+	}
 	val, err := strconv.ParseUint(digits, 16, 64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid chunker polynomial: %w", err)
