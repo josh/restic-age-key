@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/josh/restic-api/api/backend"
-	"github.com/josh/restic-api/api/errors"
 	"github.com/josh/restic-api/api/repository"
 	"github.com/josh/restic-api/api/restic"
 )
@@ -502,7 +501,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		blockedKeyID = originalKeyID
 	} else if removesCurrentKey && !dryRun {
 		if replacementRepo == nil {
-			return result, errors.Fatal("refusing to remove key currently used to access repository")
+			return result, errCurrentKey
 		}
 		repoForRemoval = replacementRepo
 		blockedKeyID = replacementRepo.KeyID()
@@ -579,7 +578,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 }
 
 // errCurrentKey is why set keeps the key the repository was opened with.
-var errCurrentKey = stderrors.New("refusing to remove key currently used to access repository")
+var errCurrentKey = errors.New("refusing to remove key currently used to access repository")
 
 // SetError is a set that wrote what it could but left keys it should have
 // removed. Its message is the command line's; Reasons says what went wrong,

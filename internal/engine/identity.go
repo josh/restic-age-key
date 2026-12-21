@@ -3,11 +3,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
-	"github.com/josh/restic-api/api/errors"
 	"github.com/josh/restic-api/api/repository"
 	"github.com/josh/restic-api/api/repository/crypto"
 	"github.com/josh/restic-api/api/restic"
@@ -72,7 +72,7 @@ func openKey(ctx context.Context, repo *repository.Repository, id restic.ID, pas
 
 	userKey, err := crypto.KDF(crypto.Params{N: k.N, R: k.R, P: k.P}, k.Salt, password)
 	if err != nil {
-		return errors.Wrap(err, "crypto.KDF")
+		return fmt.Errorf("crypto.KDF: %w", err)
 	}
 
 	nonce, ciphertext := k.Data[:userKey.NonceSize()], k.Data[userKey.NonceSize():]
@@ -83,7 +83,7 @@ func openKey(ctx context.Context, repo *repository.Repository, id restic.ID, pas
 
 	var master crypto.Key
 	if err := json.Unmarshal(buf, &master); err != nil {
-		return errors.Wrap(err, "Unmarshal")
+		return fmt.Errorf("Unmarshal: %w", err)
 	}
 	if !master.Valid() {
 		return errors.New("Invalid key for repository")

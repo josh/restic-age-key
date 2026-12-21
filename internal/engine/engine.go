@@ -2,7 +2,7 @@ package engine
 
 import (
 	"context"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,7 +12,6 @@ import (
 	"github.com/josh/restic-api/api/backend/logger"
 	"github.com/josh/restic-api/api/backend/retry"
 	"github.com/josh/restic-api/api/backend/sema"
-	"github.com/josh/restic-api/api/errors"
 	"github.com/josh/restic-api/api/options"
 	"github.com/josh/restic-api/api/repository"
 )
@@ -59,7 +58,7 @@ func (o *Options) backendErrorLog(msg string, args ...any) {
 }
 
 // ErrNoRepository reports that nothing exists at the location yet.
-var ErrNoRepository = stderrors.New("repository does not exist")
+var ErrNoRepository = errors.New("repository does not exist")
 
 // noRepositoryError marks a backend's own report that the repository does
 // not exist, which restic gives a different error value, as ErrNoRepository.
