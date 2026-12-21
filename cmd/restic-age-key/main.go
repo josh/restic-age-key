@@ -421,6 +421,7 @@ func runCommand(cmd *cobra.Command, args []string, gopts *globalOptions, fn func
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop)
 
 	err := newRootCommand().ExecuteContext(ctx)
 	if err == nil {
