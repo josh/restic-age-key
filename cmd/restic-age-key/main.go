@@ -1056,6 +1056,21 @@ func helperContextErr(ctx context.Context, timeoutMsg string) error {
 	}
 }
 
+func runHelperCommand(ctx context.Context, args []string, kind string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Stderr = os.Stderr
+	cmd.WaitDelay = time.Second
+
+	output, err := cmd.Output()
+	if err != nil {
+		if cerr := helperContextErr(ctx, fmt.Sprintf("timeout exceeded while executing %s command", kind)); cerr != nil {
+			return nil, cerr
+		}
+		return nil, err
+	}
+	return output, nil
+}
+
 func readIdentityCommand(ctx context.Context, opts *globalOptions) (func(), error) {
 	noop := func() {}
 
@@ -1080,20 +1095,14 @@ func readIdentityCommand(ctx context.Context, opts *globalOptions) (func(), erro
 		return noop, errors.New("identity command is empty")
 	}
 
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Stderr = os.Stderr
-
-	output, err := cmd.Output()
+	output, err := runHelperCommand(ctx, args, "identity")
 	if err != nil {
-		if cerr := helperContextErr(ctx, "timeout exceeded while executing identity command"); cerr != nil {
-			return noop, cerr
-		}
 		return noop, err
 	}
 
 	filename, closeCallback, err := writeTempFile("identity-*", output)
 	if err != nil {
-		return closeCallback, err
+		return noop, err
 	}
 
 	opts.identityFile = filename
@@ -1106,20 +1115,19 @@ func writeTempFile(pattern string, data []byte) (string, func(), error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to create temporary file: %w", err)
 	}
+	name := tmpFile.Name()
 
-	closeCallback := func() {
+	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
-		_ = os.Remove(tmpFile.Name())
-	}
-
-	_, err = tmpFile.Write(data)
-	if err != nil {
-		closeCallback()
-
+		_ = os.Remove(name)
 		return "", nil, fmt.Errorf("failed to write to temporary file: %w", err)
 	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", nil, fmt.Errorf("failed to close temporary file: %w", err)
+	}
 
-	return tmpFile.Name(), closeCallback, nil
+	return name, func() { _ = os.Remove(name) }, nil
 }
 
 var errNoPassword = errors.New("no password given")
@@ -1183,13 +1191,10 @@ func readPasswordFromCommand(ctx context.Context, passwordCommand string) (strin
 		return "", errors.New("password command is empty")
 	}
 
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Stderr = os.Stderr
-
-	output, err := cmd.Output()
+	output, err := runHelperCommand(ctx, args, "password")
 	if err != nil {
-		if cerr := helperContextErr(ctx, "timeout exceeded while executing password command"); cerr != nil {
-			return "", cerr
+		if ctx.Err() != nil {
+			return "", err
 		}
 		return "", fmt.Errorf("failed to execute password command: %w", err)
 	}

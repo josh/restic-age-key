@@ -1,0 +1,22 @@
+env RESTIC_REPOSITORY=$WORK/repo
+exec restic init --password-file $WORK/password.txt
+exec restic-age-key add --password-file $WORK/password.txt --recipient age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7
+
+! exec restic-age-key list --timeout=1s --password-command 'sh -c "hang 10 2>/dev/null & wait"'
+! stdout .
+stderr 'timeout exceeded while executing password command'
+
+! exec restic-age-key password --timeout=1s --identity-command 'sh -c "hang 10 2>/dev/null & wait"'
+! stdout .
+stderr 'timeout exceeded while executing identity command'
+
+mkdir $WORK/idtmp
+env TMPDIR=$WORK/idtmp
+exec restic-age-key password --identity-command 'print-file key.txt'
+stdout '^[a-f0-9]{64}$'
+exec sh -c 'test -z "$(ls -A "$WORK/idtmp")"'
+
+-- password.txt --
+secret
+-- key.txt --
+AGE-SECRET-KEY-16HXZ3F6C8JSN9NDFCD8XLGHKS7L39M5PVCS3A53DXX5WT9SPV65Q08EAAY
