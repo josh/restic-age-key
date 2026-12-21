@@ -1013,6 +1013,11 @@ func runHelperCommand(ctx context.Context, args []string, kind string) ([]byte, 
 	cmd.WaitDelay = time.Second
 
 	output, err := cmd.Output()
+	// The command itself succeeded; a child it left running still holds its
+	// output open.
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+		return output, nil
+	}
 	if err != nil {
 		if cerr := helperContextErr(ctx, fmt.Sprintf("timeout exceeded while executing %s command", kind)); cerr != nil {
 			return nil, cerr

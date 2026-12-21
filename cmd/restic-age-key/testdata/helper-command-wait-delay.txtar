@@ -10,6 +10,13 @@ stderr 'timeout exceeded while executing password command'
 ! stdout .
 stderr 'timeout exceeded while executing identity command'
 
+# A command that succeeds is not failed for a child still holding its output.
+exec restic-age-key list --password-command 'sh -c "print-file password.txt; hang 10 2>/dev/null & exit 0"'
+stdout 'age1tmkxjxzan25j6rmjpuffq2ft8z45q75knm356qaypcczvsz4pvds46d9l7'
+
+exec restic-age-key password --identity-command 'sh -c "print-file key.txt; hang 10 2>/dev/null & exit 0"'
+stdout '^[a-f0-9]{64}$'
+
 mkdir $WORK/idtmp
 env TMPDIR=$WORK/idtmp
 exec restic-age-key password --identity-command 'print-file key.txt'
