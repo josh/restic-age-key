@@ -156,7 +156,7 @@ func savePreparedAgeKey(ctx context.Context, repo *repository.Repository, be bac
 	if err := be.Save(ctx, h, backend.NewByteReader(key.raw, be.Hasher())); err != nil {
 		cleanupErr := cleanupUnverifiedKey(ctx, repo, be, key.id)
 		if cleanupErr != nil {
-			return false, fmt.Errorf("failed to save key to backend: %v; failed to remove it: %w", err, cleanupErr)
+			return false, fmt.Errorf("failed to save key to backend: %w; failed to remove it: %w", err, cleanupErr)
 		}
 		return false, fmt.Errorf("failed to save key to backend: %w", err)
 	}
@@ -263,7 +263,7 @@ func verifyKeyAccess(ctx context.Context, be backend.Backend, id restic.ID, pass
 func verifyNewAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, id restic.ID, password string, expectedMaster crypto.Key) error {
 	if _, err := verifyKeyAccess(ctx, be, id, password, expectedMaster); err != nil {
 		if cleanupErr := cleanupUnverifiedKey(ctx, repo, be, id); cleanupErr != nil {
-			return fmt.Errorf("failed to verify new key %s: %v; failed to remove it: %w", id.Str(), err, cleanupErr)
+			return fmt.Errorf("failed to verify new key %s: %w; failed to remove it: %w", id.Str(), err, cleanupErr)
 		}
 		return fmt.Errorf("failed to verify new key %s: %w", id.Str(), err)
 	}
