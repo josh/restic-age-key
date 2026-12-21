@@ -33,6 +33,10 @@ type ageKey struct {
 	AgeData   []byte `json:"age-data"`
 }
 
+func (k ageKey) isIncomplete() bool {
+	return len(k.AgeData) == 0 || len(k.Data) < crypto.CiphertextLength(0)
+}
+
 // Recipient is an age public key and the labels of its key. Its JSON form is
 // one entry of a recipients file.
 type Recipient struct {
@@ -436,7 +440,7 @@ func Inspect(ctx context.Context, o *Options, loadAgeKeys bool) (State, error) {
 		if key.AgePubkey == "" {
 			return nil
 		}
-		if len(key.AgeData) == 0 || len(key.Data) == 0 {
+		if key.isIncomplete() {
 			return fmt.Errorf("age key %s is incomplete", id.Str())
 		}
 

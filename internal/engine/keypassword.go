@@ -58,6 +58,9 @@ func decryptPassword(ctx context.Context, age Age, data []byte) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	if len(out) == 0 {
+		return "", errors.New("age returned no decrypted data")
+	}
 
 	return hex.EncodeToString(out), nil
 }

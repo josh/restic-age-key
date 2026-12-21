@@ -66,13 +66,13 @@ func openKey(ctx context.Context, repo *repository.Repository, id restic.ID, pas
 	if k.KDF != "scrypt" {
 		return errors.New("only supported KDF is scrypt()")
 	}
+	if len(k.Data) < crypto.CiphertextLength(0) {
+		return errors.New("invalid key file, data too short")
+	}
 
 	userKey, err := crypto.KDF(crypto.Params{N: k.N, R: k.R, P: k.P}, k.Salt, password)
 	if err != nil {
 		return errors.Wrap(err, "crypto.KDF")
-	}
-	if len(k.Data) < crypto.CiphertextLength(0) {
-		return errors.New("invalid key file, data too short")
 	}
 
 	nonce, ciphertext := k.Data[:userKey.NonceSize()], k.Data[userKey.NonceSize():]
@@ -155,6 +155,7 @@ func (r *Repo) IdentityPassword(ctx context.Context, age Age, preferred map[stri
 
 		var key ageKey
 		if err := json.Unmarshal(data, &key); err != nil {
+			keysComplete = false
 			return nil
 		}
 		if len(key.Data) < crypto.CiphertextLength(0) {
@@ -192,6 +193,12 @@ func (r *Repo) IdentityPassword(ctx context.Context, age Age, preferred map[stri
 
 	var verifyErr error
 	for _, candidate := range candidates {
+		if len(candidate.ageData) == 0 {
+			if keyErr == nil {
+				keyErr = fmt.Errorf("age key %s is incomplete", candidate.id.Str())
+			}
+			continue
+		}
 		password, err := decryptPassword(ctx, age, candidate.ageData)
 		if err == nil {
 			if len(candidate.data) < crypto.CiphertextLength(0) {
