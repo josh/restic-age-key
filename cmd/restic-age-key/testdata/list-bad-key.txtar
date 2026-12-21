@@ -1,11 +1,15 @@
 env RESTIC_REPOSITORY=$WORK/repo
 exec restic init --password-file $WORK/password.txt
+exec restic key list --no-cache --json --password-file $WORK/password.txt
+json-get stdout id
+capture-output INIT_KEY_ID
 cp $WORK/bad-key.json $WORK/repo/keys/aecf52388568ff71c1f20404d5732580ccf9e3ab2444e49ca6e931df5b303928
 
-exec restic key list --no-cache --password-file $WORK/password.txt
+# Opening stops at a damaged key listed before the good one, so name the good one.
+exec restic key list --no-cache --key-hint $INIT_KEY_ID --password-file $WORK/password.txt
 stderr 'LoadKey\(\) failed'
 
-exec restic-age-key list --password-file $WORK/password.txt
+exec restic-age-key list --key-hint $INIT_KEY_ID --password-file $WORK/password.txt
 stderr 'LoadKey\(\) failed'
 stdout '\*[a-f0-9]{8}'
 
