@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -73,15 +75,26 @@ func PrepareRecipients(recipients []Recipient) ([]Recipient, map[string]Recipien
 	return unique, byPubkey, nil
 }
 
-func saveUpdatedAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, existing storedRecipient, recipient Recipient, dryRun bool) (restic.ID, bool, error) {
+func saveUpdatedAgeKey(ctx context.Context, repo *repository.Repository, be backend.Backend, existing storedRecipient, recipient Recipient, dryRun bool) (preparedAgeKey, bool, error) {
 	data, err := rewriteAgeKeyMetadata(existing.raw, recipient.Host, recipient.User)
 	if err != nil {
-		return restic.ID{}, false, err
+		return preparedAgeKey{}, false, err
 	}
 
-	key := preparedAgeKey{id: restic.Hash(data), raw: data}
+	key := preparedAgeKey{id: restic.Hash(data), raw: data, created: existing.created}
 	saved, err := savePreparedAgeKey(ctx, repo, be, key, true, dryRun)
-	return key.id, saved, err
+	return key, saved, err
+}
+
+func verifySavedRawKey(ctx context.Context, repo *repository.Repository, id restic.ID, expected []byte) error {
+	saved, err := repo.LoadRaw(ctx, restic.KeyFile, id)
+	if err != nil {
+		return fmt.Errorf("failed to read back key: %w", err)
+	}
+	if !bytes.Equal(saved, expected) {
+		return errors.New("stored key differs from expected content")
+	}
+	return nil
 }
 
 func recipientKeySpec(recipient Recipient) setKeySpec {
@@ -421,34 +434,38 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 	var replacementRepo *repository.Repository
 
 	for _, creation := range keysToCreate {
-		var id restic.ID
+		var key preparedAgeKey
 		var password string
 		var created bool
-		var createdAt time.Time
+		var verifyAccess bool
 
 		if creation.updatesExisting {
-			id, created, err = saveUpdatedAgeKey(ctx, repo, be, creation.existing, creation.recipient, dryRun)
+			key, created, err = saveUpdatedAgeKey(ctx, repo, be, creation.existing, creation.recipient, dryRun)
 			if err == nil && creation.existing.ID == originalKeyID {
 				password = r.password
+				verifyAccess = true
 			}
-			createdAt = creation.existing.created
 		} else {
-			id = creation.prepared.id
+			key = creation.prepared
 			password = creation.prepared.password
+			verifyAccess = true
 			created, err = savePreparedAgeKey(ctx, repo, be, creation.prepared, true, dryRun)
-			createdAt = creation.prepared.created
 		}
 		if err != nil {
 			return result, fmt.Errorf("failed to add key %s: %w", DisplayPubkey(creation.recipient.Pubkey), err)
 		}
 
 		var verifiedRepo *repository.Repository
-		if !dryRun && password != "" {
-			verifiedRepo, err = verifyKeyAccess(ctx, be, id, password, expectedMaster)
+		if !dryRun {
+			if verifyAccess {
+				verifiedRepo, err = verifyKeyAccess(ctx, be, key.id, password, expectedMaster)
+			} else {
+				err = verifySavedRawKey(ctx, repo, key.id, key.raw)
+			}
 			if err != nil {
 				if created {
-					if cleanupErr := cleanupUnverifiedKey(ctx, repo, be, id); cleanupErr != nil {
-						r.opts.logf(LevelWarn, "failed to remove unverified key %s: %v", id.Str(), cleanupErr)
+					if cleanupErr := cleanupUnverifiedKey(ctx, repo, be, key.id); cleanupErr != nil {
+						r.opts.logf(LevelWarn, "failed to remove unverified key %s: %v", key.id.Str(), cleanupErr)
 					}
 				}
 				return result, fmt.Errorf("failed to verify key %s: %w", DisplayPubkey(creation.recipient.Pubkey), err)
@@ -458,11 +475,11 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		r.opts.logf(LevelInfo, "%sAdd key %s for %s@%s", logPrefix, DisplayPubkey(creation.recipient.Pubkey), creation.recipient.User, creation.recipient.Host)
 		if !dryRun {
 			result.Added = append(result.Added, KeyInfo{
-				ID:      id,
+				ID:      key.id,
 				Pubkey:  creation.recipient.Pubkey,
 				User:    creation.recipient.User,
 				Host:    creation.recipient.Host,
-				Created: createdAt,
+				Created: key.created,
 			})
 		}
 
@@ -536,12 +553,26 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		if err != nil {
 			return result, fmt.Errorf("failed to inspect reconciled repository keys: %w", err)
 		}
+		if len(finalInventory.invalid) > 0 {
+			invalidIDs := make([]restic.ID, 0, len(finalInventory.invalid))
+			for id := range finalInventory.invalid {
+				invalidIDs = append(invalidIDs, id)
+			}
+			slices.SortFunc(invalidIDs, func(a, b restic.ID) int {
+				return bytes.Compare(a[:], b[:])
+			})
+			id := invalidIDs[0]
+			return result, fmt.Errorf("failed to inspect reconciled key %s: %w", id.Str(), finalInventory.invalid[id])
+		}
 
 		for _, recipients := range finalInventory.recipients {
 			for _, recipient := range recipients {
 				result.Final = append(result.Final, recipient.Recipient)
 			}
 		}
+		slices.SortFunc(result.Final, func(a, b Recipient) int {
+			return bytes.Compare(a.ID[:], b.ID[:])
+		})
 	}
 
 	return result, nil
