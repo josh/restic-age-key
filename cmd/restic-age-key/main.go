@@ -662,15 +662,17 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 		if err == nil && state.Exists {
 			var existingKeyIDs []restic.ID
 			if opts.recipientsFile != "" {
-				if err := runKeySet(ctx, setOptions{
+				ids, err := reconcileKeys(ctx, setOptions{
 					commonOptions:  opts.commonOptions,
 					recipientsFile: opts.recipientsFile,
 					host:           opts.host,
 					user:           opts.user,
 					output:         opts.output,
-				}); err != nil {
+				}, opts.output != "" || opts.JSON)
+				if err != nil {
 					return err
 				}
+				existingKeyIDs = ids
 			} else {
 				if len(state.AgeKeys) == 0 {
 					return errors.New("repository is incompletely initialized: no age-encrypted keys found")
@@ -695,27 +697,13 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 			}
 
 			if opts.JSON {
-				keyIDs := existingKeyIDs
-				if opts.recipientsFile != "" {
-					// The initial inspection skipped the keys because set was
-					// about to rewrite them; read the reconciled set instead of
-					// reporting a shape without ageKeyIds.
-					reconciled, err := engine.Inspect(ctx, opts.engineOptions(), true)
-					if err != nil {
-						return err
-					}
-					for _, ageKey := range reconciled.AgeKeys {
-						keyIDs = append(keyIDs, ageKey.ID)
-					}
-				}
-
 				// The repository is never decrypted on this path, so its ID is
 				// unknown; report what is known rather than nothing at all.
 				status := repoInitSuccess{
 					MessageType: "already_initialized",
 					Repository:  repositoryDisplayLocation(opts.globalOptions),
 				}
-				for _, keyID := range keyIDs {
+				for _, keyID := range existingKeyIDs {
 					status.AgeKeyIDs = append(status.AgeKeyIDs, keyID.String())
 				}
 				if err := json.NewEncoder(os.Stdout).Encode(status); err != nil {
@@ -820,48 +808,57 @@ func runRepoInit(ctx context.Context, opts repoInitOptions) error {
 }
 
 func runKeySet(ctx context.Context, opts setOptions) error {
+	_, err := reconcileKeys(ctx, opts, opts.output != "")
+	return err
+}
+
+func reconcileKeys(ctx context.Context, opts setOptions, wantFinal bool) ([]restic.ID, error) {
 	if err := resolveRepo(&opts.globalOptions, &opts.repoOptions); err != nil {
-		return err
+		return nil, err
 	}
 
 	if opts.recipientsFile == "" {
-		return errors.Fatal("Please specify recipients file (--recipients-file)")
+		return nil, errors.Fatal("Please specify recipients file (--recipients-file)")
 	}
 
 	setRecipients, err := readRecipientsFile(opts.recipientsFile)
 	if err != nil {
-		return errors.Fatalf("Unable to read recipients file: %v", err)
+		return nil, errors.Fatalf("Unable to read recipients file: %v", err)
 	}
 
 	setRecipients, desiredByPubkey, err := engine.PrepareRecipients(setRecipients)
 	if err != nil {
-		return errors.Fatalf("Invalid recipients file: %v", err)
+		return nil, errors.Fatalf("Invalid recipients file: %v", err)
 	}
 
 	r, err := openRepositoryWithPasswordPreferring(ctx, opts.commonOptions, desiredByPubkey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		_ = r.Close()
 	}()
 
-	result, err := r.SetRecipients(ctx, ageProgram{path: opts.ageProgram}, setRecipients, engine.Recipient{Host: opts.host, User: opts.user}, opts.dryRun, opts.output != "")
+	result, err := r.SetRecipients(ctx, ageProgram{path: opts.ageProgram}, setRecipients, engine.Recipient{Host: opts.host, User: opts.user}, opts.dryRun, wantFinal)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if opts.output != "" && !opts.dryRun {
-		ids, missing := matchingAgeKeyIDs(result.Final, setRecipients)
-		if len(missing) > 0 {
-			return fmt.Errorf("repository is missing age keys for recipients: %s", strings.Join(missing, ", "))
-		}
+	if !wantFinal || opts.dryRun {
+		return nil, nil
+	}
+
+	ids, missing := matchingAgeKeyIDs(result.Final, setRecipients)
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("repository is missing age keys for recipients: %s", strings.Join(missing, ", "))
+	}
+	if opts.output != "" {
 		if err := writeRepoInitKeyIDs(opts.output, ids); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return nil
+	return ids, nil
 }
 
 func matchingAgeKeyIDs(ageKeys []engine.Recipient, desired []engine.Recipient) ([]restic.ID, []string) {
