@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -315,7 +315,7 @@ func scriptCutChars(ts *testscript.TestScript, neg bool, args []string) {
 func scriptSortLines(ts *testscript.TestScript, neg bool, args []string) {
 	requireArgs(ts, neg, args, "sort-lines file", 1, 1)
 	lines := readLines(ts, args[0])
-	sort.Strings(lines)
+	slices.Sort(lines)
 	writeLines(ts, lines)
 }
 

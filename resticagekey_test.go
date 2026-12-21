@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -92,13 +91,13 @@ func labels(keys []resticagekey.Key) []string {
 	for _, key := range keys {
 		out = append(out, fmt.Sprintf("%s %s@%s", key.PublicKey, key.User, key.Host))
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
 func assertLabels(t *testing.T, what string, keys []resticagekey.Key, want ...string) {
 	t.Helper()
-	sort.Strings(want)
+	slices.Sort(want)
 	if got := labels(keys); !slices.Equal(got, want) {
 		t.Errorf("%s = %q, want %q", what, got, want)
 	}

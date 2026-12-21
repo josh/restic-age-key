@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -61,6 +61,10 @@ type preparedAgeKey struct {
 	raw      []byte
 	password string
 	created  time.Time
+}
+
+func compareID(a, b restic.ID) int {
+	return bytes.Compare(a[:], b[:])
 }
 
 // calibrateParams picks the scrypt cost once per process, as restic does.
@@ -456,8 +460,8 @@ func Inspect(ctx context.Context, o *Options, loadAgeKeys bool) (State, error) {
 		return State{}, fmt.Errorf("failed to inspect repository keys: %w", err)
 	}
 
-	sort.Slice(ageKeys, func(i, j int) bool {
-		return ageKeys[i].ID.String() < ageKeys[j].ID.String()
+	slices.SortFunc(ageKeys, func(a, b Recipient) int {
+		return compareID(a.ID, b.ID)
 	})
 	return State{Exists: true, AgeKeys: ageKeys}, nil
 }

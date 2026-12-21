@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/josh/restic-api/api/backend"
@@ -181,8 +181,8 @@ func inspectSetKeys(ctx context.Context, repo *repository.Repository) (setKeyInv
 	}
 
 	for pubkey := range inventory.recipients {
-		sort.Slice(inventory.recipients[pubkey], func(i, j int) bool {
-			return inventory.recipients[pubkey][i].ID.String() < inventory.recipients[pubkey][j].ID.String()
+		slices.SortFunc(inventory.recipients[pubkey], func(a, b storedRecipient) int {
+			return compareID(a.ID, b.ID)
 		})
 	}
 	return inventory, nil
@@ -220,14 +220,7 @@ func validateSetInventory(inventory setKeyInventory, recipients []Recipient, def
 		}
 	}
 
-	invalidIDs := make([]restic.ID, 0, len(inventory.invalid))
-	for id := range inventory.invalid {
-		invalidIDs = append(invalidIDs, id)
-	}
-	sort.Slice(invalidIDs, func(i, j int) bool {
-		return invalidIDs[i].String() < invalidIDs[j].String()
-	})
-	for _, id := range invalidIDs {
+	for _, id := range slices.SortedFunc(maps.Keys(inventory.invalid), compareID) {
 		if _, repairable := repairIDs[id]; !repairable {
 			return fmt.Errorf("failed to inspect key %s: %w", id.Str(), inventory.invalid[id])
 		}
@@ -398,31 +391,18 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 		}
 	}
 
-	var stalePubkeys []string
-	for pubkey := range repoKeys {
+	for _, pubkey := range slices.Sorted(maps.Keys(repoKeys)) {
 		if _, desired := desiredByPubkey[pubkey]; !desired {
-			stalePubkeys = append(stalePubkeys, pubkey)
+			keysToRemove = append(keysToRemove, repoKeys[pubkey]...)
 		}
-	}
-	sort.Strings(stalePubkeys)
-	for _, pubkey := range stalePubkeys {
-		keysToRemove = append(keysToRemove, repoKeys[pubkey]...)
 	}
 
-	removesCurrentKey := false
-	hasPlannedReplacement := false
-	for _, existing := range keysToRemove {
-		if existing.ID == originalKeyID {
-			removesCurrentKey = true
-			break
-		}
-	}
-	for _, creation := range keysToCreate {
-		if creation.updatesExisting && creation.existing.ID == originalKeyID {
-			hasPlannedReplacement = true
-			break
-		}
-	}
+	removesCurrentKey := slices.ContainsFunc(keysToRemove, func(existing storedRecipient) bool {
+		return existing.ID == originalKeyID
+	})
+	hasPlannedReplacement := slices.ContainsFunc(keysToCreate, func(creation setKeyCreation) bool {
+		return creation.updatesExisting && creation.existing.ID == originalKeyID
+	})
 	cannotRemoveCurrent := removesCurrentKey && !hasPlannedReplacement
 
 	logPrefix := ""
@@ -553,14 +533,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 			return result, fmt.Errorf("failed to inspect reconciled repository keys: %w", err)
 		}
 		if len(finalInventory.invalid) > 0 {
-			invalidIDs := make([]restic.ID, 0, len(finalInventory.invalid))
-			for id := range finalInventory.invalid {
-				invalidIDs = append(invalidIDs, id)
-			}
-			slices.SortFunc(invalidIDs, func(a, b restic.ID) int {
-				return bytes.Compare(a[:], b[:])
-			})
-			id := invalidIDs[0]
+			id := slices.SortedFunc(maps.Keys(finalInventory.invalid), compareID)[0]
 			return result, fmt.Errorf("failed to inspect reconciled key %s: %w", id.Str(), finalInventory.invalid[id])
 		}
 
@@ -570,7 +543,7 @@ func (r *Repo) SetRecipients(ctx context.Context, age Age, recipients []Recipien
 			}
 		}
 		slices.SortFunc(result.Final, func(a, b Recipient) int {
-			return bytes.Compare(a.ID[:], b.ID[:])
+			return compareID(a.ID, b.ID)
 		})
 	}
 

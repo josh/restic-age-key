@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/josh/restic-api/api/repository"
@@ -177,18 +177,24 @@ func (r *Repo) IdentityPassword(ctx context.Context, age Age, preferred map[stri
 		return "", restic.ID{}, listErr
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		_, iPreferred := preferred[candidates[i].pubkey]
-		_, jPreferred := preferred[candidates[j].pubkey]
-		if iPreferred != jPreferred {
-			return iPreferred
+	slices.SortFunc(candidates, func(a, b identityKeyCandidate) int {
+		_, aPreferred := preferred[a.pubkey]
+		_, bPreferred := preferred[b.pubkey]
+		if aPreferred != bPreferred {
+			if aPreferred {
+				return -1
+			}
+			return 1
 		}
-		iHinted := matchesKeyHint(keyHint, candidates[i].id)
-		jHinted := matchesKeyHint(keyHint, candidates[j].id)
-		if iHinted != jHinted {
-			return iHinted
+		aHinted := matchesKeyHint(keyHint, a.id)
+		bHinted := matchesKeyHint(keyHint, b.id)
+		if aHinted != bHinted {
+			if aHinted {
+				return -1
+			}
+			return 1
 		}
-		return candidates[i].id.String() < candidates[j].id.String()
+		return compareID(a.id, b.id)
 	})
 
 	var verifyErr error

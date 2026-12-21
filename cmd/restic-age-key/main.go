@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -34,6 +35,17 @@ var (
 	RcloneProgram = "rclone"
 	Version       = "1.4.0"
 )
+
+const exitStatusHelp = `
+EXIT STATUS
+===========
+
+Exit status is 0 if the command was successful.
+Exit status is 1 if there was any error.
+Exit status is 10 if the repository does not exist.
+Exit status is 11 if the repository is already locked.
+Exit status is 12 if the password is incorrect.
+`
 
 type globalOptions struct {
 	global.Options
@@ -185,19 +197,9 @@ It supports listing existing keys, adding new keys, and retrieving passwords.`,
 
 	listOpts := defaultCommonOptions()
 	listCommand := &cobra.Command{
-		Use:   "list",
-		Short: "List all keys in the repository",
-		Long: `The list command lists all keys stored in the repository.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+		Use:               "list",
+		Short:             "List all keys in the repository",
+		Long:              "The list command lists all keys stored in the repository.\n" + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := listOpts
@@ -216,19 +218,9 @@ Exit status is 12 if the password is incorrect.
 		user:          username,
 	}
 	addCommand := &cobra.Command{
-		Use:   "add",
-		Short: "Add a new key to the repository",
-		Long: `The add command adds a new age-encrypted key to the repository.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+		Use:               "add",
+		Short:             "Add a new key to the repository",
+		Long:              "The add command adds a new age-encrypted key to the repository.\n" + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := addOpts
@@ -256,16 +248,7 @@ Exit status is 12 if the password is incorrect.
 		Short: "Set keys in the repository based on a recipients file",
 		Long: `The set command adds missing pubkeys, updates user and host metadata for existing
 pubkeys, and removes keys that aren't present in the recipients file.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+` + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := setOpts
@@ -281,19 +264,9 @@ Exit status is 12 if the password is incorrect.
 
 	passwordOpts := passwordOptions{repoOptions: defaultRepoOptions()}
 	passwordCommand := &cobra.Command{
-		Use:   "password",
-		Short: "Retrieve the password for a key",
-		Long: `The password command decrypts and prints the repository password using an age identity.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+		Use:               "password",
+		Short:             "Retrieve the password for a key",
+		Long:              "The password command decrypts and prints the repository password using an age identity.\n" + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := passwordOpts
@@ -311,19 +284,9 @@ Exit status is 12 if the password is incorrect.
 		fromRepositoryFile: os.Getenv("RESTIC_FROM_REPOSITORY_FILE"),
 	}
 	fromPasswordCommand := &cobra.Command{
-		Use:   "from-password",
-		Short: "Retrieve the password for a key",
-		Long: `The from-password command decrypts and prints the password of the repository given by --from-repo.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+		Use:               "from-password",
+		Short:             "Retrieve the password for a key",
+		Long:              "The from-password command decrypts and prints the password of the repository given by --from-repo.\n" + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := fromPasswordOpts
@@ -349,19 +312,9 @@ Exit status is 12 if the password is incorrect.
 		chunkerPolynomial: os.Getenv("RESTIC_AGE_CHUNKER_POLYNOMIAL"),
 	}
 	repoInitCommand := &cobra.Command{
-		Use:   "repo-init",
-		Short: "Initialize a new repository with an age encrypted key",
-		Long: `The repo-init command creates a new repository whose key is encrypted to one or more age recipients.
-
-EXIT STATUS
-===========
-
-Exit status is 0 if the command was successful.
-Exit status is 1 if there was any error.
-Exit status is 10 if the repository does not exist.
-Exit status is 11 if the repository is already locked.
-Exit status is 12 if the password is incorrect.
-`,
+		Use:               "repo-init",
+		Short:             "Initialize a new repository with an age encrypted key",
+		Long:              "The repo-init command creates a new repository whose key is encrypted to one or more age recipients.\n" + exitStatusHelp,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts := repoInitOpts
@@ -888,11 +841,13 @@ func matchingAgeKeyIDs(ageKeys []engine.Recipient, desired []engine.Recipient) (
 		}
 	}
 
-	sort.Slice(ids, func(i, j int) bool {
-		return ids[i].String() < ids[j].String()
-	})
-	sort.Strings(missing)
+	slices.SortFunc(ids, compareID)
+	slices.Sort(missing)
 	return ids, missing
+}
+
+func compareID(a, b restic.ID) int {
+	return bytes.Compare(a[:], b[:])
 }
 
 // writeOutputFile writes data to path in place, the way age's --output does, so
@@ -925,19 +880,14 @@ func writeRepoInitKeyIDs(path string, ids []restic.ID) error {
 		return errors.New("no age key IDs available for output")
 	}
 
-	ids = append([]restic.ID(nil), ids...)
-	sort.Slice(ids, func(i, j int) bool {
-		return ids[i].String() < ids[j].String()
-	})
+	ids = slices.Clone(ids)
+	slices.SortFunc(ids, compareID)
+	ids = slices.Compact(ids)
 
 	var out strings.Builder
-	lastID := ""
 	for _, id := range ids {
-		if id.String() == lastID {
-			continue
-		}
-		out.WriteString(id.Str() + "\n")
-		lastID = id.String()
+		out.WriteString(id.Str())
+		out.WriteByte('\n')
 	}
 
 	return writeOutputFile(path, out.String(), "key ids")
@@ -978,7 +928,7 @@ func sameFilePath(pathA, pathB string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if filepath.Clean(absA) == filepath.Clean(absB) {
+	if absA == absB {
 		return true, nil
 	}
 
@@ -1308,7 +1258,7 @@ func repositoryDisplayLocation(opts globalOptions) string {
 	return location.StripPassword(opts.Backends, opts.Repo)
 }
 
-func verbosef(gopts globalOptions, format string, args ...interface{}) {
+func verbosef(gopts globalOptions, format string, args ...any) {
 	if gopts.Quiet {
 		return
 	}
