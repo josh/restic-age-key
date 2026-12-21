@@ -502,7 +502,7 @@ func runKeyList(ctx context.Context, opts commonOptions) error {
 	}
 
 	if opts.JSON {
-		var out []ListKey
+		out := make([]ListKey, 0, len(keys))
 		for _, key := range keys {
 			out = append(out, ListKey{
 				ID:        key.ID.String(),
