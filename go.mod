@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/josh/restic-api v0.20.0
-	github.com/restic/chunker v0.5.0
+	github.com/restic/chunker v0.6.0
 	github.com/rogpeppe/go-internal v1.16.0
 	github.com/spf13/cobra v1.10.2
 )
